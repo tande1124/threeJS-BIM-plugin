@@ -83,7 +83,7 @@ export default {
                     id: "rm-tileset",
                     name: "RM地形",
                     visible: true,
-                    url: 'http://192.168.8.77:3000/data/3dtiles/rm/tileset.json',
+                    url: 'http://192.168.1.30:3000/data/3dtiles/rm/tileset.json',
                 },
             ],
             gltfSources: [
@@ -91,7 +91,7 @@ export default {
                     id: "RM_",
                     name: "RM模型",
                     visible: true,
-                    url: "http://192.168.8.77:3000/data/gltf/rm/RM_.glb",
+                    url: "http://192.168.1.30:3000/data/gltf/rm/RM_.glb",
                 }
 
             ],
