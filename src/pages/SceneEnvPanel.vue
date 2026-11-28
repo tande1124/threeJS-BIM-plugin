@@ -115,7 +115,7 @@ export default {
   },
   methods: {
     loadConfig() {
-      const src = bimControls.getEnvConfig() ?? sceneConfig.envConfig
+      const src = bimControls.getEnvConfig() ?? sceneConfig?.envConfig
       if (src) {
         this.cfg = JSON.parse(JSON.stringify(src))
         // 防御：配置缺少 shadow 块时补全默认值，避免模板访问 undefined 属性崩溃
