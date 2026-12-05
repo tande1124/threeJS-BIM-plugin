@@ -1,45 +1,48 @@
 <template>
     <div class="bim-plus-container">
         <!-- 场景A -->
-        <InsBimPlusViewer class="bim-viewer" ref="bimViewer" @ready="onReady"
-            @model-loaded="onModelLoaded" @error="onError" @gltf-pick="onPartClick" @label-click="onLabelClick" />
+        <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :sceneCode="code" @model-loaded="onModelLoaded"
+            @error="onError" @gltf-pick="onPartClick" @label-click="onLabelClick" />
+        <!-- 场景B -->
+        <!-- <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :viewerId="'ins-bim-viewer-twin'"
+            @ready="(ctrl) => onReady(ctrl, 'bimViewer')" @gltf-pick="onPartClick" @label-click="onLabelClick" /> -->
         <div class="toolbar">
             <div class="toolbar-group">
                 <el-button type="primary" size="small" @click="loadTilesets">加载地形</el-button>
                 <el-button type="primary" size="small" @click="loadBIM">加载bim</el-button>
                 <el-button type="primary" size="small" @click="loadBIMOverlay">叠加载bim</el-button>
                 <el-button type="primary" size="small" @click="loadLabels">加载标签</el-button>
+                <el-button type="primary" size="small" plain @click="loadGeoJSON">施工布置图</el-button>
             </div>
 
             <div class="toolbar-group">
-                <el-button type="warning" size="small" @click="setSceneCoordinate">场景坐标配置</el-button>
-                <el-button type="warning" size="small" @click="openSceneEnv">环境设置</el-button>
+                <el-button type="warning" size="small" @click="openConfigPanel">参数设置</el-button>
+                <el-button type="warning" size="small" @click="setSceneCoordinate">场景配准</el-button>
             </div>
             <div class="toolbar-group">
                 <el-button type="success" size="small" @click="getModelInfo">模型信息</el-button>
                 <el-button type="success" size="small" @click="resetView">回归视角</el-button>
                 <el-button type="success" size="small" @click="flyToTileset">定位地形</el-button>
+                <el-button type="success" size="small" @click="flyToModel">定位模型</el-button>
                 <el-button type="success" size="small" @click="setModelMaterial">模型材质</el-button>
                 <el-button type="success" size="small" @click="resetMaterial">重置材质</el-button>
+
             </div>
             <div class="toolbar-group">
                 <el-button type="danger" size="small" @click="deleteModel">删除模型</el-button>
             </div>
         </div>
-        <div class="operate-bar">
-            <div class="toolbar-group">
-                <el-switch v-model="envShow" active-text="环境" @change="handleSceneEvent" />
-                <el-checkbox v-model="canansShow" @change="handleDualPassToggle">双透视</el-checkbox>
-                <el-checkbox v-model="labelsVisible" @change="handleRenderLabels">标签</el-checkbox>
-            </div>
-            <div class="toolbar-group">
-                <el-checkbox v-model="globalOutline" @change="handleGlobalOutline">全局描边</el-checkbox>
-                <el-checkbox v-model="tileShow" @change="handleLayerToggle">地形</el-checkbox>
-                <el-slider size="small" v-show="tileShow" v-model="tileOpacity" :min="0" :max="100" :step="1"
-                    style="width: 80px;margin-right: 20px;" @input="handleTileOpacity" />
-            </div>
 
+        <div v-show="showProjectTree" class="project-tree-panel">
+            <div class="panel-header">
+                <span>工程列表</span>
+                <el-button type="info" link @click="showProjectTree = false">关闭</el-button>
+            </div>
+            <div class="panel-body">
+                <ProjectTree ref="projectTreeRef" />
+            </div>
         </div>
+
         <div v-if="showModelTree" class="model-tree-panel">
             <div class="panel-header">
                 <span>模型结构</span>
@@ -49,36 +52,61 @@
                 <ModelTree :node="modelTreeData" :bimViewer="$refs.bimViewer" />
             </div>
         </div>
-        <div v-if="showSceneEnvPanel" class="scene-env-panel">
-            <div class="panel-header">
-                <span>环境设置</span>
-                <el-button type="info" link @click="showSceneEnvPanel = false">关闭</el-button>
-            </div>
-            <div class="panel-body">
-                <SceneEnvPanel @close="showSceneEnvPanel = false" />
-            </div>
-        </div>
+        <EnvConfigPanel ref="configPanel" @close="onConfigPanelClose" @geo-change="onCalibrationGeoChange"
+            @dragging-changed="onCalibrationDraggingChanged" />
     </div>
 </template>
 
 <script>
 import { createApp } from "vue";
+import * as THREE from 'three';
 import PartInfoLabel from "./PartInfoLabel.vue";
 import ModelTree from "./ModelTree.vue";
-import SceneEnvPanel from "./SceneEnvPanel.vue";
+import ProjectTree from "./ProjectTree.vue";
+import EnvConfigPanel from "./EnvConfigPanel.vue";
+import {
+    scenePositionToLonLat,
+    gaussKrugerForward,
+} from '../utils/geo-coordinate';
 import { bimControls } from '../exports/bimControls'
+import { overlayControls } from '../exports/overlayControls'
 import sceneConfig from '../config/scene-config'
-import InsBimPlusViewer from "../components/InsBimViewer/index.vue";
+
 
 export default {
     components: {
-        InsBimPlusViewer,
         ModelTree,
-        SceneEnvPanel,
+        ProjectTree,
+        EnvConfigPanel,
     },
     data() {
         return {
+            code: "BIM_RM",
             tilesetSources: [
+                // {
+                //     id: "bd-tileset",
+                //     name: "bd地形",
+                //     visible: true,
+                //     url: 'http://192.168.8.77:8081/System/unigisserver/dataserver/BDa_MAIN_3DTILES/tileset.json',
+                // },
+                // {
+                //     id: "rm-tileset",
+                //     name: "RM地形",
+                //     visible: true,
+                //     url: 'http://192.168.8.77:3000/data/3dtiles/rm/tileset.json',
+                // },
+                //  {
+                //     id: "jfs-tileset",
+                //     name: "JFS地形",
+                //     visible: true,
+                //     url: 'http://192.168.8.77:3000/data/3dtiles/jfs/tileset.json',
+                // },
+                {
+                    id: "gx-tileset",
+                    name: "GX地形",
+                    visible: true,
+                    url: 'http://192.168.8.77:8081/System/unigisserver/dataserver/gx/20260929/tileset.json',
+                },
                 {
                     id: "rm-tileset",
                     name: "RM地形",
@@ -87,6 +115,30 @@ export default {
                 },
             ],
             gltfSources: [
+                // {
+                //     id: "bd",
+                //     name: "BD模型",
+                //     visible: true,
+                //     url: "http://192.168.8.77:3000/data/gltf/bd.glb",
+                // },
+                // {
+                //     id: "rm",
+                //     name: "rm模型",
+                //     visible: true,
+                //     url: "http://192.168.8.77:3000/data/gltf/rm/RM_.glb",
+                // }
+                // {
+                //     id: "jfs",
+                //     name: "JFS模型",
+                //     visible: true,
+                //     url: "http://192.168.8.77:3000/data/gltf/jfs/jfs.glb",
+                // },
+                {
+                    id: "gx",
+                    name: "GX模型",
+                    visible: true,
+                    url: "http://192.168.8.77:3000/data/gltf/road.glb",
+                },
                 {
                     id: "RM_",
                     name: "RM模型",
@@ -95,102 +147,20 @@ export default {
                 }
 
             ],
-            envConfig: sceneConfig.envConfig,
-            controller: null, // 底层控制器实例
-            envShow: true, // 环境显示
-            tileShow: false, // 地形显示
-            tileOpacity: 100, // 地形透明度 (0~100)
-            canansShow: false, // 双透视显示
-            globalOutline: false, // 全局描边
-            labelsVisible: false, // 标签显示
+            envConfig: sceneConfig?.envConfig,
             modelTreeData: null, // 模型树数据
             showModelTree: false, // 是否显示模型树面板
-            showSceneEnvPanel: false,
+            showProjectTree: false, // 是否显示工程列表面板
+            showConfigPanel: false,
 
-            labelConfig: {
-                // 图层组类型（同类型标签归为一组，便于整体显隐控制）
-                type: "label",
-                list: [
-                    {
-                        id: 1,
-                        name: "料仓场地",
-                        longitude: 98.348505,
-                        latitude: 29.633465,
-                        altitude: 2711.1,
-                        model: "L05",
-                        opts: {
-                            ringColor: "#fff", // 圆环/涟漪/名称牌主题色
-                            animationType: "bounce", // 动画类型：bounce / rotate / both / none
-                            animEnabled: false, // 是否启用动画
-                            scale: 200, // 整体缩放，BIM 场景较大建议 30-80
-                            labelHeight: 0.2, // 图标离地高度
-                            rippleEnabled: true, // 底部涟漪开关（原 ripple）
-                            showName: true, // 是否显示名称牌
-                            nameTagStyle: "stacked", // 名称牌样式：bubble / glow / plaque / stacked
-                            nameTagHeight: 1.5, // 名称牌偏移距离
-                            nameTagScale: 1, // 名称牌大小
-                            nameTagRot: 0, // 名称牌旋转角度（度）
-                            nameTagOrientation: "vertical", // 名称牌方向：vertical / horizontal
-                            texture: "T0538", // 智能轻便型便携球机
-                            rotation: 0, // 整体 Y 轴旋转角度（度）
-                        },
-                    },
-                    {
-                        id: 2,
-                        name: "边坡", // 标签名称（显示在名称牌上）
-                        longitude: 98.345574, // 经度
-                        latitude: 29.650348, // 纬度
-                        altitude: 2829.9, // 高程（米）
-                        model: "L06",
-                        opts: {
-                            ringColor: "#fff", // 圆环/涟漪/名称牌主题色
-                            animationType: "both", // 动画类型：bounce / rotate / both / none
-                            animEnabled: true, // 是否启用动画
-                            scale: 200, // 整体缩放，BIM 场景较大建议 30-80
-                            labelHeight: 0.2, // 图标离地高度
-                            rippleEnabled: true, // 底部涟漪开关（原 ripple）
-                            showName: true, // 是否显示名称牌
-                            nameTagStyle: "stacked", // 名称牌样式：bubble / glow / plaque / stacked
-                            nameTagHeight: 1.5, // 名称牌偏移距离
-                            nameTagScale: 1, // 名称牌大小
-                            nameTagRot: 0, // 名称牌旋转角度（度）
-                            nameTagOrientation: "vertical", // 名称牌方向：vertical / horizontal
-                            texture: "T0513", // 固定球型摄像头（防爆）
-                            rotation: 0, // 整体 Y 轴旋转角度（度）
-                        },
-                    },
-                    {
-                        id: 3,
-                        name: "定位", // 标签名称（显示在名称牌上）
-                        longitude: 98.351632, // 经度
-                        latitude: 29.618925, // 纬度
-                        altitude: 2632.9, // 高程（米）
-                        model: "L01",
-                        opts: {
-                            ringColor: "#fff", // 圆环/涟漪/名称牌主题色
-                            animationType: "both", // 动画类型：bounce / rotate / both / none
-                            animEnabled: true, // 是否启用动画
-                            scale: 200, // 整体缩放，BIM 场景较大建议 30-80
-                            labelHeight: 0.2, // 图标离地高度
-                            rippleEnabled: true, // 底部涟漪开关（原 ripple）
-                            showName: true, // 是否显示名称牌
-                            nameTagStyle: "stacked", // 名称牌样式：bubble / glow / plaque / stacked
-                            nameTagHeight: 1.5, // 名称牌偏移距离
-                            nameTagScale: 1, // 名称牌大小
-                            nameTagRot: 0, // 名称牌旋转角度（度）
-                            nameTagOrientation: "vertical", // 名称牌方向：vertical / horizontal
-                            rotation: 0, // 整体 Y 轴旋转角度（度）
-                        },
-                    },
-                ],
-            },
+            originGeoOrigin: null
         };
     },
+    created() { },
     methods: {
         // 场景就绪后，给触发的那个 viewer 应用环境配置
-        async onReady(controller) {
+        async onReady(controller, refName) {
             const v = this.$refs.bimViewer;
-            this.controller = controller;
             if (!v) return;
             v.applyEnvConfig(this.envConfig);
         },
@@ -200,8 +170,16 @@ export default {
         },
         onError({ type, error }) { },
         onPartClick(info) {
-            if (!info || !this.controller) return;
-
+            if (!info?.object) return;
+            // 配准拖拽模式：转发拾取给配准面板（用于移动控制柄）
+            if (this.showConfigPanel) {
+                const configPanel = this.$refs.configPanel;
+                const calPanel = configPanel?.$refs.calibrationPanelRef;
+                if (calPanel?.visible && calPanel?.dragging) {
+                    configPanel.handleGltfPick(info);
+                    return;
+                }
+            }
             // 创建 DOM 容器，挂载 Vue 组件，添加到 3D 场景
             const el = document.createElement("div");
             const app = createApp(PartInfoLabel, {
@@ -211,15 +189,40 @@ export default {
             app.mount(el);
 
             if (this.$refs.bimViewer) {
-                // const pos = info.worldPosition.clone()
+                const pos = info.worldPosition.clone()
                 // pos.z += 0  // 抬高值，可根据需要调整
                 // pos.y += 50  // 抬高值，可根据需要调整
-                this.$refs.bimViewer.addAnnotation(info.worldPosition, el, app);
+                this.$refs.bimViewer.addAnnotation(pos, el, app);
             }
         },
 
         onLabelClick(info) {
+            if (!info) return;
+            // // 配准拖拽中不响应标签点击
+            // const calPanel = this.$refs.configPanel?.$refs.calibrationPanelRef;
+            // if (calPanel?.dragging) return;
+            // const el = document.createElement("div");
+            // const app = createApp(PartInfoLabel, {
+            //     name: info.name,
+            //     path: '-',
+            // });
+            // app.mount(el);
 
+            // if (this.$refs.bimViewer) {
+            //     const pos = info.position?.clone()
+            //     pos.z += 0  // 抬高值，可根据需要调整
+            //     pos.y += 100  // 抬高值，可根据需要调整
+            //     this.$refs.bimViewer.addAnnotation(pos, el, app);
+            // }
+
+            if (info.type === 'text-label') {
+                overlayControls.flyToTextLabel(info.id);
+            } else {
+                overlayControls.flyToLabel(info.id);
+            }
+
+            // 同步 ProjectTree 节点选中
+            this.$refs.projectTreeRef?.selectNode(info.id);
         },
 
         async loadTilesets() {
@@ -254,70 +257,313 @@ export default {
         async loadLabels() {
             if (!this.$refs.bimViewer) return;
             this.$refs.bimViewer.showLoading('正加载标签…');
-            await this.$refs.bimViewer.renderLabels(this.labelConfig);
+
+            let params = {
+                ringColor: "#fff", // 圆环/涟漪/名称牌主题色
+                animationType: "both", // 动画类型：bounce / rotate / both / none
+                animEnabled: false, // 是否启用动画
+                scale: 150, // 整体缩放，BIM 场景较大建议 30-80
+                labelHeight: 0, // 图标离地高度
+                rippleEnabled: false, // 底部涟漪开关（原 ripple）
+                showName: true, // 是否显示名称牌
+                nameTagStyle: "stacked", // 名称牌样式：bubble / glow / plaque / stacked
+                nameTagHeight: 1.3, // 名称牌偏移距离
+                nameTagScale: 0.8, // 名称牌大小
+                nameTagRot: 0, // 名称牌旋转角度（度）
+                nameTagOrientation: "vertical", // 名称牌方向：vertical / horizontal
+                rotation: 0, // 整体 Y 轴旋转角度（度）
+                autoFlyOnClick: false,
+                pointerEvents: true,  // 阻止鼠标事件穿透，避免同时点击到模型
+            }
+            const cameraConfig = {
+                type: "camera",
+                opts: {
+                    ...params,
+                    texture: "T0513"
+                },
+                list: [
+                    {
+                        id: "0-4-1",
+                        name: "边坡",
+                        longitude: 101.01858324,
+                        latitude: 30.17634514,
+                        altitude: 2735.38
+                    },
+                    {
+                        id: "0-4-2",
+                        name: "上水库",
+                        longitude: 101.01076382,
+                        latitude: 30.19444741,
+                        altitude: 2858.25,
+                        status: "offline",
+                    }
+                ]
+            }
+
+
+            await this.$refs.bimViewer.renderLabels(cameraConfig);
+
+            const securityConfig = {
+                type: "security",
+                opts: {
+                    ...params,
+                    image: "./img/label/haz_chem.jpg", // 图标图片 URL
+                },
+                list: [
+                    {
+                        id: "0-5-1",
+                        name: "油料库",
+                        longitude: 101.01705205,
+                        latitude: 30.16408194,
+                        altitude: 2662.40
+                    }
+                ]
+            }
+            await this.$refs.bimViewer.renderLabels(securityConfig);
             this.$refs.bimViewer.hideLoading();
         },
 
-        handleSceneEvent() {
-            if (this.$refs.bimViewer) {
-                this.$refs.bimViewer.controlEnvEnabled(this.envShow);
+        async loadGeoJSON() {
+            this.showProjectTree = !this.showProjectTree;
+            this.$refs.bimViewer.showLoading('正加载工程数据…');
+            // 道路
+            const roadJsonUrl = "http://192.168.8.77:3000/data/geojson/lhk/road.geojson";
+            const roadjson = await fetch(roadJsonUrl).then(res => res.json());
+            this.$refs.bimViewer.renderGeoJSON('road', roadjson, {
+                color: '#F0FF06',
+                fillOpacity: 1,
+                lineWidth: 2,
+                clampToGround: false,
+                showLabels: false,
+                height: 4000
+            });
+
+
+            // 施工布置图
+            const constructionJsonUrl = "http://192.168.8.77:3000/data/geojson/lhk/construction.geojson";
+            const constructionjson = await fetch(constructionJsonUrl).then(res => res.json());
+            this.$refs.bimViewer.renderGeoJSON('construction', constructionjson, {
+                color: '#06FFF9',
+                fillOpacity: 0.4,
+                lineWidth: 2,
+                clampToGround: false,
+                height: 4000,
+                labelMaxDistance: 2000
+            });
+
+
+            // 工程部位
+            const textConfig = {
+                type: "text-label",
+                list: [
+                    {
+                        id: "0-6-1",
+                        name: "上库进出水口",
+                        longitude: 101.0253667,
+                        latitude: 30.202309,
+                        altitude: 2878.2,
+                        labelMaxDistance: 9000
+                    },
+                    {
+                        id: "0-6-2",
+                        name: "下库进出水口",
+                        longitude: 101.018237,
+                        latitude: 30.174921,
+                        altitude: 2599.9,
+                        labelMaxDistance: 9000
+                    },
+                    {
+                        id: "0-6-3",
+                        name: "引水隧洞",
+                        longitude: 101.019801,
+                        latitude: 30.191269,
+                        altitude: 3088.6,
+                        labelMaxDistance: 9000
+                    },
+                    {
+                        id: "0-6-4",
+                        name: "地下厂房",
+                        longitude: 101.016063,
+                        latitude: 30.179327,
+                        altitude: 2742.9,
+                        labelMaxDistance: 9000
+                    },
+                    {
+                        id: "0-6-5",
+                        name: "导流洞",
+                        longitude: 101.016471,
+                        latitude: 30.166884,
+                        altitude: 2609.6,
+                        labelMaxDistance: 9000
+                    }
+                ]
             }
+
+            await overlayControls.renderTextLabels(textConfig);
+            setTimeout(() => {
+                this.$refs.bimViewer.hideLoading();
+            }, 1000);
         },
-        handleLayerToggle() {
-            if (this.$refs.bimViewer) {
-                this.$refs.bimViewer.setModelVisibleByType("3dtiles", this.tileShow);
-            }
-        },
-        handleTileOpacity(val) {
-            if (this.$refs.bimViewer) {
-                this.$refs.bimViewer.setTilesOpacity(val / 100);
-            }
-        },
-        handleGlobalOutline(val) {
-            if (this.$refs.bimViewer) {
-                this.$refs.bimViewer.setGlobalOutline(val);
-            }
-        },
-        handleDualPassToggle() {
-            if (this.$refs.bimViewer) {
-                this.$refs.bimViewer.setDualPass(this.canansShow);
-            }
-        },
-        async handleRenderLabels() {
-            if (!this.$refs.bimViewer) return;
-            this.$refs.bimViewer.setLabelVisible("label", this.labelsVisible);
-        },
+
+
+        // 获取模型信息
         getModelInfo() {
             const id = this.gltfSources[0]?.id;
             if (!id || !this.$refs.bimViewer) return;
             this.modelTreeData = this.$refs.bimViewer.getModelTreeById(id);
             this.showModelTree = !!this.modelTreeData;
         },
+        // 飞行到地形
         flyToTileset() {
             if (!this.$refs.bimViewer) return;
             this.$refs.bimViewer.flyToModel("rm-tileset");
         },
+        // 飞行到模型
+        flyToModel() {
+            const id = this.gltfSources[0]?.id;
+            if (!id || !this.$refs.bimViewer) return;
+            this.$refs.bimViewer.flyToModel(id, 3000, "glb");
+        },
+        // 重置视图
         resetView() {
             if (!this.$refs.bimViewer) return;
-            this.$refs.bimViewerA.resetCamera({
+
+            const view = window._cameraConfig || {
                 position: { x: -4166.70, y: 2500.09, z: 5035.86 },
                 target: { x: 0.00, y: 0.00, z: 0.00 }
-            });
-        },
-        async setSceneCoordinate() {
-            if (!this.$refs.bimViewer) return;
-            await this.$refs.bimViewer.setGltfGeoOrigin({
-                centralMeridianDeg: 99,
-                offsetX: 436200,
-                offsetY: 3282400,
-                offsetZ: 2000,
-                verticalScale: 1,
-            });
+            }
+            this.$refs.bimViewer.resetCamera(view);
         },
 
-        openSceneEnv() {
-            this.showSceneEnvPanel = !this.showSceneEnvPanel;
+        // 设置场景坐标系
+        async setSceneCoordinate() {
+            if (!this.$refs.bimViewer) return;
+
+            // if (this.originGeoOrigin) {
+            //     await this.$refs.bimViewer.setGltfGeoOrigin(this.originGeoOrigin);
+            //     this._syncCalPanelFromModel();
+            //     return;
+            // }
+            await this.$refs.bimViewer.setGltfGeoOrigin({
+                // 班达 
+                // centralMeridianDeg: 99,
+                // offsetX: 393162.27,
+                // offsetY: 3344235.58,
+                // offsetZ: 3205.13,
+                // headingDeg: -153.197,
+
+                // 如美
+                // centralMeridianDeg: 99,
+                // offsetX: 435987.63 ,
+                // offsetY:  3282163.54,
+                // offsetZ: 2910.14,
+                // headingDeg: 0,
+
+                // 九峰山
+                // centralMeridianDeg: 114,
+                // offsetX: 468342.16,
+                // offsetY:3943053.25,
+                // offsetZ: 868.96,
+                // headingDeg: -7.488,
+
+                // 古贤
+                centralMeridianDeg: 111,
+                offsetX: 452632.23,
+                offsetY: 4011734.15,
+                offsetZ: 689.43,
+                headingDeg: 0.929
+
+            });
+            // this._syncCalPanelFromModel();
         },
+
+        /** 打开参数设置面板 */
+        openConfigPanel(defaultTab) {
+            this.showConfigPanel = !this.showConfigPanel;
+            if (this.showConfigPanel) {
+                this.$nextTick(() => {
+                    const panel = this.$refs.configPanel;
+                    if (panel) {
+                        const ctrl = this.$refs.bimViewer?.controller;
+                        const geo = this._readModelGeoOrigin(ctrl);
+                        panel.show(this.$refs.bimViewer, { defaultTab, geoOrigin: geo });
+                    }
+                });
+            }
+        },
+        // 配准参数面板关闭
+        onConfigPanelClose() {
+            this.showConfigPanel = false;
+        },
+
+        // 配准参数变更
+        onCalibrationGeoChange(geo) {
+            // 配准参数实时同步（可用于持久化）
+        },
+        // 拖拽状态变更
+
+        onCalibrationDraggingChanged(active) {
+            // 拖拽状态变更
+        },
+
+        /**
+         * 读取模型当前的配准参数。
+         * 优先用加载/应用时缓存到 userData.geoOrigin 的值；
+         * 没有缓存时从模型根节点的世界位置反算。
+         */
+        _readModelGeoOrigin(ctrl) {
+            const model = ctrl?.gltfModelLoader?.root?.children?.[0];
+            if (!model) return null;
+
+            const cached = model.userData?.geoOrigin;
+            if (cached) return { ...cached };
+
+            // 没有缓存时从模型世界位姿反算（必须用高斯的正算给出真实的东/北坐标，
+            // 不能填 0 —— offsetX=0 意味着假东 900000 往西 500 km，模型会飞出地形）
+            const derived = ctrl?.gltfModelLoader?.readGeoOrigin?.(model);
+            if (derived) {
+                return {
+                    centralMeridianDeg: derived.centralMeridianDeg,
+                    offsetX: derived.offsetX,
+                    offsetY: derived.offsetY,
+                    offsetZ: derived.offsetZ,
+                    headingDeg: derived.headingDeg,
+                };
+            }
+
+            const ecefToScene = ctrl.getEcefToSceneTransform?.();
+            if (!ecefToScene) return null;
+
+            model.updateMatrixWorld(true);
+            const originScene = new THREE.Vector3().setFromMatrixPosition(model.matrixWorld);
+            const llh = scenePositionToLonLat(originScene, ecefToScene);
+            if (!llh) return null;
+
+            const centralMeridianDeg = Math.round(llh.longitude / 3) * 3;
+            const { easting, northing } = gaussKrugerForward(
+                llh.longitude,
+                llh.latitude,
+                centralMeridianDeg,
+            );
+            return {
+                centralMeridianDeg,
+                offsetX: easting,
+                offsetY: northing,
+                offsetZ: llh.height,
+                headingDeg: 0,
+            };
+        },
+
+        /** 将模型当前配准参数同步到 CalibrationPanel */
+        _syncCalPanelFromModel() {
+            const panel = this.$refs.configPanel?.$refs.calibrationPanelRef;
+            const ctrl = this.$refs.bimViewer?.controller;
+            if (!panel || !ctrl) return;
+            const geo = this._readModelGeoOrigin(ctrl);
+            if (geo) panel.currentGeoOrigin = { ...geo };
+        },
+
+
         setModelMaterial() {
             if (!this.$refs.bimViewer) return;
             this.$refs.bimViewer.setPartMaterial('引水工程', 'm29');
@@ -326,7 +572,7 @@ export default {
         resetMaterial() {
             if (!this.$refs.bimViewer) return;
             this.$refs.bimViewer.setPartMaterial('引水工程', '');
-        },
+        }
     },
 };
 </script>
@@ -369,20 +615,6 @@ body,
     align-items: center;
 }
 
-.operate-bar {
-    position: absolute;
-    top: 60px;
-    left: 10px;
-    display: flex;
-    gap: 8px;
-    padding: 5px 12px;
-    background: rgba(255, 255, 255, 0.9);
-    border-radius: 6px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-    z-index: 100;
-    align-items: center;
-}
-
 .toolbar-group {
     display: flex;
     gap: 12px;
@@ -392,6 +624,36 @@ body,
 .toolbar-group+.toolbar-group {
     padding-left: 16px;
     border-left: 1px solid #dcdfe6;
+}
+
+.project-tree-panel {
+    position: absolute;
+    top: 60px;
+    left: 10px;
+    width: 260px;
+    max-height: calc(100% - 80px);
+    background: rgba(255, 255, 255, 0.95);
+    border-radius: 6px;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.15);
+    display: flex;
+    flex-direction: column;
+    z-index: 100;
+}
+
+.project-tree-panel .panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 12px;
+    border-bottom: 1px solid #ebeef5;
+    font-size: 14px;
+    font-weight: 500;
+}
+
+.project-tree-panel .panel-body {
+    flex: 1;
+    overflow: auto;
+    padding: 8px;
 }
 
 .model-tree-panel {
@@ -422,35 +684,5 @@ body,
     flex: 1;
     overflow: auto;
     padding: 8px;
-}
-
-.scene-env-panel {
-    position: fixed;
-    top: 120px;
-    right: 20px;
-    width: 340px;
-    max-height: calc(100% - 80px);
-    background: rgba(255, 255, 255, 0.95);
-    border-radius: 6px;
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.15);
-    display: flex;
-    flex-direction: column;
-    z-index: 9999;
-}
-
-.scene-env-panel .panel-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 8px 12px;
-    border-bottom: 1px solid #ebeef5;
-    font-size: 14px;
-    font-weight: 500;
-}
-
-.scene-env-panel .panel-body {
-    flex: 1;
-    overflow: visible;
-    padding: 8px 12px;
 }
 </style>

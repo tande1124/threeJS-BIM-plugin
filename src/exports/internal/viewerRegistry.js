@@ -41,3 +41,13 @@ export function getViewer(id) {
   if (id !== undefined) return viewers.get(id) ?? null
   return _primaryId ? viewers.get(_primaryId) ?? null : null
 }
+
+/**
+ * 解析实际使用的 viewerId（将 undefined 规范化为 _primaryId）。
+ * @param {string} [id]
+ * @returns {string|undefined}
+ */
+export function resolveViewerId(id) {
+  if (id !== undefined) return id
+  return _primaryId ?? undefined
+}

@@ -11,15 +11,20 @@
  *
  * 所有方法最后一个参数为 viewerId（可选，省略时操作第一个注册的实例）。
  */
-import { getViewer } from './internal/viewerRegistry'
+import * as THREE from 'three'
+import { getViewer, resolveViewerId } from './internal/viewerRegistry'
 import { MaterialConfigurator } from '../core/loaders/MaterialConfigurator'
 
 /** 材质配置器缓存实例，按 viewerId 隔离 */
 const _matCfgCache = new Map()
 /** 当前材质配置，按 viewerId 隔离 */
 const _materialConfigCache = new Map()
+/** 双面渲染状态，按 viewerId 隔离（undefined = 未开启） */
+const _doubleSidedState = new Map()
 
-
+/**
+ * 服务基址（独立项目下默认空字符串，相对 URL 会由 getServiceBaseUrl() 基于当前页面地址解析）。
+ */
 const ServerService = ''
 
 /**
@@ -87,10 +92,13 @@ const bimControls = {
 		const loader = c.getGltfModelLoader()
 		const matCfg = _matCfgCache.get(viewerId)
 		const matConfig = _materialConfigCache.get(viewerId)
+		// 未显式传入时复用当前场景的配准参数（window._geoInfoConfig），
+		// 叠加加载（如页面里的 loadBIMOverlay）不传 geoOrigin 也能对齐
+		const effectiveGeo = geoOrigin || window._geoInfoConfig
 
 		for (const source of sources) {
 			try {
-				const model = await loader.loadGltf(source.url, { geo: geoOrigin || window._geoInfoConfig, id: source.id, name: source.name })
+				const model = await loader.loadGltf(source.url, { geo: effectiveGeo, id: source.id, name: source.name })
 
 				if (matConfig && matCfg) {
 					matCfg.applyConfig(matConfig, model, source.id)
@@ -112,17 +120,6 @@ const bimControls = {
 				}
 			}
 		}
-	},
-
-	/**
-	 * 加载并渲染 3D 标签，完成后自动飞行到标签位置。
-	 * @param {Object} config
-	 * @param {string} [viewerId]
-	 */
-	async renderLabels(config, viewerId) {
-		const loader = getViewer(viewerId)?.getLabelRenderer()
-		if (!loader) return
-		await loader.renderFromConfig(config)
 	},
 
 	// TODO ========== 配置管理（整体替换） ==========
@@ -299,11 +296,31 @@ const bimControls = {
 			}
 
 			if (!mat.isMaterial) return false
-			part.traverse((c) => { if (c.isMesh) c.material = mat })
+			// 应用新材质后，继承当前双面渲染状态
+			const dsEnabled = _doubleSidedState.get(resolveViewerId(viewerId))
+			part.traverse((c) => {
+				if (c.isMesh) {
+					c.material = mat
+					if (dsEnabled) {
+						mat.side = THREE.DoubleSide
+						mat.needsUpdate = true
+					}
+				}
+			})
 			return true
 		}
 
-		part.traverse((c) => { if (c.isMesh) c.material = matKey })
+		// 外部直接传入材质实例
+		const dsEnabled = _doubleSidedState.get(resolveViewerId(viewerId))
+		part.traverse((c) => {
+			if (c.isMesh) {
+				c.material = matKey
+				if (dsEnabled && matKey.isMaterial) {
+					matKey.side = THREE.DoubleSide
+					matKey.needsUpdate = true
+				}
+			}
+		})
 		return true
 	},
 
@@ -343,26 +360,6 @@ const bimControls = {
 	clearHighlight(viewerId) {
 		getViewer(viewerId)?.clearGltfHighlight()
 	},
-
-
-	// TODO ========== 标注管理 ==========
-
-	/** 
-	 * 添加 HTML 标注（位置，元素）。
-	 * @param {THREE.Vector3} position
-	 * @param {HTMLElement} element
-	 * @param {Object} [vueApp]
-	 * @param {string} [viewerId]
-	 */
-	addAnnotation(position, element, vueApp, viewerId) {
-		getViewer(viewerId)?.addAnnotation(position, element, vueApp)
-	},
-
-	/** 清除所有标注 */
-	clearAnnotations(viewerId) {
-		getViewer(viewerId)?.clearAnnotations()
-	},
-
 
 
 	// TODO ========== 图层控制 ==========
@@ -458,16 +455,6 @@ const bimControls = {
 	},
 
 	/**
-	 * 切换标签图层的显隐。
-	 * @param {string} type
-	 * @param {boolean} visible
-	 * @param {string} [viewerId]
-	 */
-	setLabelVisible(type, visible, viewerId) {
-		getViewer(viewerId)?.getLabelRenderer()?.setGroupVisible(type, visible)
-	},
-
-	/**
 	 * 根据来源 ID 飞行定位到指定模型。
 	 * @param {string} id
 	 * @param {number} [duration=3000]
@@ -480,6 +467,16 @@ const bimControls = {
 	},
 
 	/**
+	 * 读取 GLB 模型当前的配准参数（从模型世界位姿反算，而非读取传入缓存）。
+	 * 与 setGltfGeoOrigin 的入参同构，可直接比较「保存值」与「实际落点」。
+	 * @param {string} [viewerId]
+	 * @returns {Object|null}
+	 */
+	getGltfGeoOrigin(viewerId) {
+		return getViewer(viewerId)?.getGltfGeoOrigin?.() ?? null
+	},
+
+	/**
 	 * 动态更新所有 GLB 模型的场景偏移配置（无需重新加载模型）。
 	 * @param {Object} newGeoInfo
 	 * @param {string} [viewerId]
@@ -488,26 +485,12 @@ const bimControls = {
 	async setGltfGeoOrigin(newGeoInfo, viewerId) {
 		// 关闭全局描边，避免影响模型偏移效果
 		this.setGlobalOutline(false, viewerId)
+		// 同步全局参数，保证后续叠加加载的模型使用同一套配准参数
+		if (newGeoInfo) window._geoInfoConfig = newGeoInfo
 		return getViewer(viewerId)?.setGltfGeoOrigin(newGeoInfo) ?? false
 	},
 
-	/**
-	 * 根据标签 ID 飞行定位到对应 3D 标签。
-	 * @param {number|string} id
-	 * @param {number} [duration=3000]
-	 * @param {string} [viewerId]
-	 */
-	flyToLabel(id, duration = 3000, viewerId) {
-		const c = getViewer(viewerId)
-		const loader = c?.getLabelRenderer()
-		if (!loader || !c) return
-		const target = loader.flyToLabel(id)
-		if (target) {
-			c.cameraManager.flyTo(target.center, target.distance / 12, duration)
-		}
-	},
-
-	// ========== 全局描边 ==========
+	// TODO ========== 全局描边 ==========
 
 	/**
 	 * 开启或关闭全局描边（EdgesGeometry 边线覆盖层）。
@@ -517,6 +500,89 @@ const bimControls = {
 	 */
 	setGlobalOutline(enabled, viewerId) {
 		getViewer(viewerId)?.setGlobalOutline(enabled)
+	},
+
+	/**
+	 * 修改全局描边参数并立即重新生成（仅在已开启时生效）。
+	 * @param {Object} options - 描边参数（只传需要修改的字段）
+	 * @param {string} [options.color] - 描边颜色，如 '#ffff'
+	 * @param {number} [options.threshold] - 边线角度阈值（度），越小边线越多
+	 * @param {number} [options.opacity] - 透明度 0~1
+	 * @param {string} [viewerId] - 查看器 ID，省略时操作第一个实例
+	 */
+	refreshOutline(options, viewerId) {
+		getViewer(viewerId)?.refreshOutline(options)
+	},
+
+	/**
+	 * 设置 GLB 模型是否双面渲染。
+	 *
+	 * 开启时保存每个材质的原始 side 值，再切换为 DoubleSide；
+	 * 关闭时从保存的值恢复，保证回到初始状态。
+	 * 注意：双面渲染会增加约 50% 的片元着色开销。
+	 *
+	 * @param {boolean} enabled - true 开启双面渲染，false 恢复初始状态
+	 * @param {string} [sourceId] - 模型来源 ID，省略时对所有 GLB 模型生效
+	 * @param {string} [viewerId]
+	 * @returns {number} 受影响的材质数量
+	 */
+	setDoubleSided(enabled, sourceId, viewerId) {
+		const loader = getViewer(viewerId)?.getGltfModelLoader()
+		if (!loader) return 0
+
+		// 规范化 viewerId 并记录状态，供后续材质替换时继承
+		const resolvedId = resolveViewerId(viewerId)
+		_doubleSidedState.set(resolvedId, !!enabled)
+
+		const seen = new Set()
+		let count = 0
+
+		const processMaterial = (mat) => {
+			if (!mat || seen.has(mat)) return
+			seen.add(mat)
+
+			if (enabled) {
+				// 首次开启时保存原始 side（后续开关复用该值）
+				if (mat._dsOriginal === undefined) {
+					mat._dsOriginal = mat.side
+				}
+				if (mat.side !== THREE.DoubleSide) {
+					mat.side = THREE.DoubleSide
+					mat.needsUpdate = true
+					count++
+				}
+			} else {
+				// 恢复保存的原始值，未保存则默认 FrontSide
+				const original = mat._dsOriginal ?? THREE.FrontSide
+				if (mat.side !== original) {
+					mat.side = original
+					mat.needsUpdate = true
+					count++
+				}
+			}
+		}
+
+		const applyToModel = (model) => {
+			model.traverse((obj) => {
+				if (!obj.isMesh || !obj.material) return
+				const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+				for (const mat of mats) processMaterial(mat)
+			})
+		}
+
+		if (sourceId) {
+			for (const model of loader.root.children) {
+				if (model.userData?.sourceId === sourceId) {
+					applyToModel(model)
+					break
+				}
+			}
+		} else {
+			for (const model of loader.root.children) {
+				applyToModel(model)
+			}
+		}
+		return count
 	},
 
 	// ========== 生命周期 ==========
@@ -533,11 +599,15 @@ const bimControls = {
 				_matCfgCache.delete(viewerId)
 			}
 			_materialConfigCache.delete(viewerId)
+			_doubleSidedState.delete(viewerId)
 		} else {
 			for (const [, matCfg] of _matCfgCache) matCfg.clearCache()
 			_matCfgCache.clear()
 			_materialConfigCache.clear()
+			_doubleSidedState.clear()
 		}
+		window._geoInfoConfig = null
+		window._envConfig = null
 	},
 }
 

@@ -145,7 +145,6 @@ bimControls.loadTilesets([
 | `offsetX` | `number` | 模型原点投影东坐标（米） |
 | `offsetY` | `number` | 模型原点投影北坐标（米） |
 | `offsetZ` | `number` | 模型原点高程（米），默认 `0` |
-| `verticalScale` | `number` | 垂直缩放比例，默认 `1` |
 
 ```js
 // 不传 geoOrigin（无地理配准）
@@ -167,9 +166,16 @@ bimControls.loadGltfModels(
 
 加载并渲染 3D 标签，完成后自动飞行到标签位置。
 
+配置分三层：`type`（图层组 ID）、`opts`（组级共享视觉参数）、`list`（逐标签数据）。
+一个 `type` 就是一组同类标签：图标模板、贴图、动画等全部共享。
+同组干净条目（不带 `opts`/`model`）数量 ≥ 50 时自动走 InstancedMesh 实例化渲染，
+draw call 与标签数量无关；小批量或带逐条目配置的条目走实体路径，保留全部配置能力。
+
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `config` | `Object` | 标签配置对象（含 `type`、`list` 字段） |
+| `config.type` | `string` | 图层组 ID（实例化桶键，`setLabelVisible` 的控制键） |
+| `config.opts` | `Object` | 组级共享视觉参数，见下表 |
+| `config.list` | `Array` | 标签列表，见下表 |
 
 **list 项字段说明：**
 
@@ -180,17 +186,22 @@ bimControls.loadGltfModels(
 | `longitude` | `number` | 是 | 经度 |
 | `latitude` | `number` | 是 | 纬度 |
 | `altitude` | `number` | 否 | 高程（米），默认 0 |
-| `model` | `string` | 否 | 模型 ID（如 `L05`）或文件路径，默认 `L06`。见 `label-assets.js` |
+| `status` | `string` | 否 | 标签状态：`'online'`（默认）/ `'offline'`（图标置灰）。运行时可用 `setLabelStatus` 切换 |
+| `image` | `string` | 否 | 逐条目贴图 ID 或路径，**仅当组级 `texture`/`image` 均为空时生效**。同图条目自动归入同一实例桶，实例化收益保留 |
+| `model` | `string` | 否 | 逃生舱：该条目用不同图标模型（走实体路径） |
+| `opts` | `Object` | 否 | 逃生舱：该条目覆盖组级配置（走实体路径） |
 
-**opts 字段说明（按重要程度排列）：**
+**opts 字段说明（组级共享，按重要程度排列）：**
 
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
+| `model` | `string` | `''`（即 `L06`） | 图标模型 ID（如 `L05`）或文件路径。见 `label-assets.js` |
 | `texture` | `string` | `''` | 贴图 ID（如 `T0538`）或文件路径。见 `label-assets.js` |
+| `image` | `string` | `''` | `texture` 的别名，`texture` 为空时生效 |
 | `ringColor` | `string` | `'#fff'` | 圆环/涟漪/名称牌主题色，CSS 颜色值 |
 | `scale` | `number` | `200` | 整体缩放 |
 | `labelHeight` | `number` | `0.2` | 图标离地高度 |
-| `emissiveBoost` | `number` | `0.3` | 自发光增亮强度，不改变图标颜色仅提升亮度（0=关闭，建议 0.2~0.5） |
+| `emissiveBoost` | `number` | `0.5` | 自发光增亮强度，不改变图标颜色仅提升亮度（0=关闭，建议 0.2~0.5） |
 | `showName` | `boolean` | `true` | 是否显示名称牌 |
 | `nameTagStyle` | `string` | `'stacked'` | 名称牌样式：`bubble` / `glow` / `plaque` / `stacked` |
 | `nameTagHeight` | `number` | `1.5` | 名称牌偏移距离 |
@@ -201,39 +212,40 @@ bimControls.loadGltfModels(
 | `animationType` | `string` | `'bounce'` | 动画类型：`bounce` / `rotate` / `both` / `none` |
 | `rippleEnabled` | `boolean` | `true` | 底部涟漪开关 |
 | `rotation` | `number` | `0` | 整体 Y 轴旋转角度（度） |
-| `phase` | `number` | `null` | 动画相位，null 则随机 |
 
 ```js
 bimControls.renderLabels({
-    type: 'label',
+    type: 'camera',
+    // 组级共享：整组同款图标/贴图/动画（实例化的前提）
+    opts: {
+        model: 'L05',
+        texture: 'T0513',
+        ringColor: '#88ddff',
+        animationType: 'both',
+        animEnabled: true,
+        scale: 200,
+        labelHeight: 0.3,
+        rippleEnabled: true,
+        showName: true,
+        nameTagStyle: 'glow',
+        nameTagHeight: 1.3,
+        nameTagScale: 1.5,
+        rotation: 0,
+    },
+    // 逐标签：只有位置/名称/状态
     list: [
-        {
-            id: 1,
-            name: '料仓场地',
-            longitude: 98.348505,
-            latitude: 29.633465,
-            altitude: 2711.1,
-            model: 'L05',
-            opts: {
-                ringColor: '#88ddff',
-                animationType: 'bounce',
-                animEnabled: true,
-                scale: 200,
-                labelHeight: 0.3,
-                rippleEnabled: true,
-                showName: true,
-                nameTagStyle: 'glow',
-                nameTagHeight: 1.3,
-                nameTagScale: 1.5,
-                nameTagRot: 0,
-                nameTagOrientation: 'vertical',
-                texture: 'T0538',
-                rotation: 0,
-            },
-        },
+        { id: 1, name: '料仓场地', longitude: 98.348505, latitude: 29.633465, altitude: 2711.1 },
+        { id: 2, name: '边坡', longitude: 98.345574, latitude: 29.650348, altitude: 2829.9,
+          status: 'offline' },   // 离线置灰
+        // 逃生舱：个别异类条目带自己的 opts/model，走实体路径
+        { id: 3, name: '防爆球机', longitude: 98.351632, latitude: 29.618925, altitude: 2632.9,
+          opts: { texture: 'T0514', scale: 300 } },
     ],
 })
 ```
+
+> 兼容性：旧的逐条目 `item.opts` / `item.model` 写法继续可用（整组走实体路径），
+> 迁移到组级 `opts` 后大批量标签自动获得实例化加速。
 
 ### 模型资源表
 
@@ -746,6 +758,27 @@ bimControls.setLabelVisible('label', false)
 
 ---
 
+### `setLabelStatus(id, status, viewerId?)`
+
+运行时切换标签状态（如设备上下线）。`'offline'` 时图标贴图与自发光置灰、
+圆环/涟漪变灰；`'online'` 恢复。实体路径与实例化路径均即时生效。
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `id` | `number \| string` | 标签 ID（renderLabels 配置中 list 项的 id） |
+| `status` | `string` | `'online'` / `'offline'` |
+| **返回** | `boolean` | 是否找到并更新 |
+
+```js
+// 设备离线 → 图标置灰
+bimControls.setLabelStatus(2, 'offline')
+
+// 设备恢复 → 还原
+bimControls.setLabelStatus(2, 'online')
+```
+
+---
+
 ### `toggleLightHelper(show, viewerId?)`
 
 显示/隐藏灯光方向辅助线（可拖拽调整光照方向）。
@@ -813,10 +846,13 @@ bimControls.flyToLabel(1, 2000)
 
 ### `setGltfGeoOrigin(newGeoInfo, viewerId?)`
 
-动态更新所有 GLB 模型的场景偏移配置（无需重新加载模型）。支持两种模式：
+动态更新所有 GLB 模型的场景偏移配置（无需重新加载模型）。
 
-- **首次设置**：模型加载时未传 geo 参数，直接应用绝对配准矩阵
-- **增量更新**：模型已有 geoOrigin 时，计算 delta 矩阵统一更新
+配准参数是完整的绝对定位参数，直接应用配准矩阵：模型位置与朝向完全由
+`centralMeridianDeg`、`offsetX`、`offsetY`、`offsetZ`、`headingDeg` 五个值决定，
+与模型当前状态无关（先复位位姿再套矩阵），重复调用幂等。
+首次定位、运行时更新、重开场景后回填走的是同一套逻辑，
+因此「拖拽把模型对到地形上 → 读出这 5 个参数保存 → 下次直接回填」可精确复现。
 
 所有模型共享同一套地理配准参数，只计算一次矩阵，毫秒级完成。仅影响 GLB 模型，3D Tiles 不受影响。
 
@@ -833,7 +869,10 @@ bimControls.flyToLabel(1, 2000)
 | `offsetX` | `number` | 模型原点投影东坐标（米） |
 | `offsetY` | `number` | 模型原点投影北坐标（米） |
 | `offsetZ` | `number` | 模型原点高程（米），默认 `0` |
-| `verticalScale` | `number` | 垂直缩放比例，默认 `1` |
+| `headingDeg` | `number` | 绕模型自身竖直轴的方向角（度），默认 `0` |
+
+> 模型局部轴约定：x→东、y→高程、z→南（右手系）。方向角绕局部 +Y 旋转，
+> 与配准面板反算出的 `headingDeg` 同号，可直接回填。
 
 ```js
 // 设置/更新模型地理位置（异步等待地形就绪）
@@ -842,8 +881,28 @@ await bimControls.setGltfGeoOrigin({
     offsetX: 436200,
     offsetY: 3282400,
     offsetZ: 2000,
-    verticalScale: 1,
+    headingDeg: 25.957,
 })
+```
+
+**配准自检**：每次应用后会在控制台打印一行 `[GltfModelLoader] 配准自检`，
+包含模型实际落点经纬度、场景原点（地形中心）经纬度、两者距离、以及
+ΔE/ΔN/ΔH 和「请求/实测」方向角。
+
+- `ΔE/ΔN/ΔH ≈ 0` 且方向角一致 → 矩阵链路正常；
+- `离地形中心` 几十公里 → 这组 `offsetX/offsetY/centralMeridianDeg` 不是这块地形的坐标；
+- 方向角对不上 → 局部基的左手系符号被改过（见 `createHeadingMatrix` 注释）。
+
+---
+
+### `getGltfGeoOrigin(viewerId?)`
+
+从模型**当前世界位姿**反算配准参数（不是读缓存），返回结构同 `setGltfGeoOrigin` 的入参，
+另附 `longitude/latitude/scenePosition`。用于核对「保存的值」和「实际落点」是否一致。
+
+```js
+const actual = bimControls.getGltfGeoOrigin()
+console.log(actual) // { centralMeridianDeg, offsetX, offsetY, offsetZ, headingDeg, longitude, latitude, ... }
 ```
 
 ---

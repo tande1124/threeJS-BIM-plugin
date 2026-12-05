@@ -6,6 +6,8 @@
 			<div class="viewer-loading-spinner"></div>
 			<div class="viewer-loading-text">{{ loadingText }}</div>
 		</div>
+		<!-- 坐标拾取浮层（Ctrl + 右键） -->
+		<CoordinatePicker :controller="controller" />
 	</div>
 </template>
 
@@ -13,12 +15,22 @@
 import { defineComponent, markRaw } from 'vue'
 import { BimViewerController } from '../../core/viewer/BimViewerController'
 import { bimControls } from '../../exports/bimControls'
+import { overlayControls } from '../../exports/overlayControls'
 import { registerViewer, unregisterViewer } from '../../exports/internal/viewerRegistry'
+import { loadSceneByCode, loadPbsStructure } from '../../services/index'
+import { structureControls } from '../../exports/structureControls'
+import CoordinatePicker from '../common/CoordinatePicker.vue'
+
 export default defineComponent({
 	name: 'InsBimPlusViewer',
+	components: { CoordinatePicker },
 	emits: ['ready', 'gltf-pick', 'label-click', 'model-loaded', 'error'],
 	props: {
 		viewerId: { type: String, default: 'ins-bim-plus-viewer' },
+		sceneCode: { type: String, default: '' },   // 场景编码
+		structureId: { type: String, default: '' }, // 根节点structureId，没有则加载全部pbs节点树
+		stage: { type: Number, default: 4 }, // 模型阶段
+		pbsTreeData: Object,
 	},
 	data() {
 		return {
@@ -48,12 +60,24 @@ export default defineComponent({
 						console.log('Gltf 模型点击事件', info)
 						if (!info) this.clearAnnotations()
 						this.$emit('gltf-pick', info)
+						// 使用 structureName 查找structure，引水工程_1或引水工程_2模型被点击后都响应为引水工程这个pbs节点被点击
+						const structure = this.structureNameMap?.[info?.structureName]
+						// 发送structure或null
+						this.$emit('structure-click', {
+							structure,
+							event: info
+						})
 					},
 					onLabelClick: (info) => {
 						console.log('3D 标签点击事件', info)
 						this.clearAnnotations()
 						this.$emit('label-click', info)
-						this.flyToLabel(info.id)
+						// 仅在配置了 autoFlyOnClick 时才自动飞行
+						// pick() 已把该配置归一化到 info.autoFlyOnClick（实体/实例桶都可用）
+						const shouldAutoFly = info.autoFlyOnClick === true
+						if (shouldAutoFly) {
+							this.flyToLabel(info.id)
+						}
 					},
 				}),
 			)
@@ -63,8 +87,46 @@ export default defineComponent({
 			// 注册到全局注册中心，供 bimControls 外部 API 使用
 			registerViewer(this.viewerId, this.controller)
 
+
+			// 加载 PBS 结构树并构建映射表
+			const pbs = await loadPbsStructure({
+				orgId: this.$userInfo.OrgId,
+				structureId: this.structureId,
+				stage: this.stage,
+				pbsTreeData: this.pbsTreeData,
+			})
+			this.pbs = pbs
+			console.log('PBS 结构树', pbs)
+			this.structureMap = {}         // 实际加载的数据
+			this.structureCodeMap = {}
+			this.structureNameMap = {}
+			this.controller.oriPbs = pbs   // 原始 PBS 数据
+			this.controller.structureMap = this.structureMap
+			this.controller.structureCodeMap = this.structureCodeMap
+			this.controller.structureNameMap = this.structureNameMap
+
+
 			this.loading = false
+			if (this.sceneCode) {
+				await this.loadScene()
+			}
 			this.$emit('ready', this.controller)
+		},
+
+		/** 根据场景编码加载场景（委托给 services/loadSceneByCode） */
+		async loadScene() {
+			const vid = this.viewerId
+			await loadSceneByCode(this.sceneCode, {
+				viewerId: vid,
+				showLoading: (text) => this.showLoading(text),
+				hideLoading: () => this.hideLoading(),
+				onModelLoaded: (id, url, model) => {
+					this._fillStructureMap(model)
+					bimControls.refreshSceneShadows(vid)
+					this.$emit('model-loaded', { id, url })
+				},
+				onError: (msg) => this.$message.error(msg),
+			})
 		},
 
 
@@ -89,6 +151,7 @@ export default defineComponent({
 			const vid = this.viewerId
 			return bimControls.loadGltfModels(sources, geoOrigin, vid, {
 				onModelLoaded: (id, url, model) => {
+					this._fillStructureMap(model)
 					bimControls.refreshSceneShadows(vid)
 					this.$emit('model-loaded', { id, url })
 				},
@@ -127,7 +190,7 @@ export default defineComponent({
 
 		/**
 		 * 获取当前相机位置和观察目标。
-		 * 返回格式与 camera 配置一致，可直接用于 applyCameraConfig。
+		 * 返回格式与 biz-config.js 的 camera 配置一致，可直接用于 applyCameraConfig。
 		 * @returns {{ position: {x,y,z}, target: {x,y,z} } | null}
 		 */
 		getCameraInfo() {
@@ -136,7 +199,8 @@ export default defineComponent({
 
 		/**
 		 * 回归视角。
-		 * 传入 cameraConfig 时平滑飞行到指定位置，否则自动聚焦到已加载场景的包围盒中心。
+		 * 传入 cameraConfig 时平滑飞行到指定位置，否则优先读取 biz-config.js 配置，
+		 * 均无配置时自动聚焦到已加载场景的包围盒中心。
 		 * @param {Object} [cameraConfig] - 相机配置（可选）
 		 * @param {{ x?: number, y?: number, z?: number }} [cameraConfig.position] - 相机位置
 		 * @param {{ x?: number, y?: number, z?: number }} [cameraConfig.target] - 观察目标点
@@ -242,12 +306,71 @@ export default defineComponent({
 		 * @param {Object} [vueApp] - 关联的 Vue app 实例，清理时自动 unmount
 		 */
 		addAnnotation(position, element, vueApp) {
-			bimControls.addAnnotation(position, element, vueApp, this.viewerId)
+			overlayControls.addAnnotation(position, element, vueApp, this.viewerId)
 		},
 
 		/** 清除所有标注 */
 		clearAnnotations() {
-			bimControls.clearAnnotations(this.viewerId)
+			overlayControls.clearAnnotations(this.viewerId)
+		},
+
+		/**
+		 * 渲染 GeoJSON 数据（线/面要素）。
+		 * @param {string} id - 图层唯一标识
+		 * @param {Object} geojson - GeoJSON 数据
+		 * @param {Object} [options] - 渲染选项
+		 */
+		renderGeoJSON(id, geojson, options) {
+			overlayControls.renderGeoJSON(id, geojson, options, this.viewerId)
+		},
+
+		/**
+		 * 移除指定 GeoJSON 图层。
+		 * @param {string} id - 图层标识
+		 */
+		removeGeoJSON(id) {
+			overlayControls.removeGeoJSON(id, this.viewerId)
+		},
+
+		/** 移除所有 GeoJSON 图层 */
+		clearGeoJSON() {
+			overlayControls.clearGeoJSON(this.viewerId)
+		},
+
+		/**
+		 * 飞行定位到指定 GeoJSON 图层。
+		 * @param {string} id - 图层标识
+		 * @param {number} [duration=1500] - 飞行动画时长（ms）
+		 */
+		flyToGeoJSON(id, duration) {
+			return overlayControls.flyToGeoJSON(id, duration, this.viewerId)
+		},
+
+		/**
+		 * 控制指定 GeoJSON 图层的显隐。
+		 * @param {string} id - 图层标识
+		 * @param {boolean} visible
+		 */
+		setGeoJSONVisible(id, visible) {
+			overlayControls.setGeoJSONVisible(id, visible, this.viewerId)
+		},
+
+		/**
+		 * 高亮 GeoJSON 图层中匹配 RefName 的要素。
+		 * @param {string} layerId - 图层标识
+		 * @param {string} refName - 要素 RefName
+		 * @param {string} [highlightColor] - 高亮颜色
+		 * @returns {boolean}
+		 */
+		highlightGeoFeature(layerId, refName, highlightColor) {
+			return overlayControls.highlightGeoFeature(layerId, refName, highlightColor, this.viewerId)
+		},
+
+		/**
+		 * 清除当前 GeoJSON 要素高亮。
+		 */
+		clearGeoFeatureHighlight() {
+			overlayControls.clearGeoFeatureHighlight(this.viewerId)
 		},
 
 
@@ -263,7 +386,7 @@ export default defineComponent({
 
 		/** 控制环境贴图是否启用 */
 		controlEnvEnabled(enabled) {
-						bimControls.controlEnvEnabled(enabled, this.viewerId)
+			bimControls.controlEnvEnabled(enabled, this.viewerId)
 		},
 
 		/**
@@ -308,6 +431,25 @@ export default defineComponent({
 		},
 
 		/**
+		 * 设置 GLB 模型是否双面渲染。
+		 * @param {boolean} enabled
+		 */
+		setDoubleSided(enabled) {
+			bimControls.setDoubleSided(enabled, modelId, this.viewerId)
+		},
+
+		/**
+		 * 修改全局描边参数并立即重新生成（仅在已开启时生效）。
+		 * @param {Object} options - 描边参数
+		 * @param {string} [options.color] - 描边颜色
+		 * @param {number} [options.threshold] - 边线角度阈值（度）
+		 * @param {number} [options.opacity] - 透明度 0~1
+		 */
+		refreshOutline(options) {
+			bimControls.refreshOutline(options, this.viewerId)
+		},
+
+		/**
 		 * 根据来源 ID 飞行定位到指定模型。
 		 * @param {string} id - 数据源 ID
 		 * @param {number} [duration=3000] - 飞行动画时长（毫秒）
@@ -327,7 +469,6 @@ export default defineComponent({
 		 * @param {number} newGeoInfo.offsetX - 东坐标（米）
 		 * @param {number} newGeoInfo.offsetY - 北坐标（米）
 		 * @param {number} [newGeoInfo.offsetZ=0] - 高程（米）
-		 * @param {number} [newGeoInfo.verticalScale=1] - 垂直缩放比例
 		 * @returns {Promise<boolean>}
 		 */
 		async setGltfGeoOrigin(newGeoInfo) {
@@ -335,12 +476,22 @@ export default defineComponent({
 		},
 
 		/**
-		 * 加载并渲染 3D 标签，完成后自动飞行到标签位置。
-		 * 图标路径由配置对象的 list[].icon 字段指定。
-		 * @param {Object} config - 标签配置对象（含 type、list 字段）
+		 * 反查模型当前实际的配准参数（从世界位姿反算），用于核对保存值与落点。
+		 * @returns {Object|null}
 		 */
-		async renderLabels(config) {
-			await bimControls.renderLabels(config, this.viewerId)
+		getGltfGeoOrigin() {
+			return bimControls.getGltfGeoOrigin(this.viewerId)
+		},
+
+		/**
+		 * 加载并渲染 3D 标签，完成后自动飞行到标签位置。
+		 * 配置格式：{ type, opts(组级共享视觉参数), list(逐标签：位置/名称/状态) }，
+		 * 大批量同配置标签自动走 InstancedMesh 实例化渲染。
+		 * @param {Object} config - 标签配置对象
+		 * @param {boolean} [shouldRemoveExisting=true] - 是否先删除同类型已有标签（false 时可追加标签）
+		 */
+		async renderLabels(config, shouldRemoveExisting = true) {
+			await overlayControls.renderLabels(config, this.viewerId, shouldRemoveExisting)
 		},
 
 		/**
@@ -349,7 +500,17 @@ export default defineComponent({
 		 * @param {boolean} visible
 		 */
 		setLabelVisible(type, visible) {
-			bimControls.setLabelVisible(type, visible, this.viewerId)
+			overlayControls.setLabelVisible(type, visible, this.viewerId)
+		},
+
+		/**
+		 * 运行时切换标签状态（如设备上下线）：'offline' 图标置灰，'online' 恢复。
+		 * @param {number|string} id - 标签 ID
+		 * @param {string} status - 'online' | 'offline'
+		 * @returns {boolean} 是否找到并更新
+		 */
+		setLabelStatus(id, status) {
+			return overlayControls.setLabelStatus(id, status, this.viewerId)
 		},
 
 		/**
@@ -358,11 +519,171 @@ export default defineComponent({
 		 * @param {number} [duration=3000] - 飞行动画时长（毫秒）
 		 */
 		flyToLabel(id, duration = 3000) {
-			bimControls.flyToLabel(id, duration, this.viewerId)
+			overlayControls.flyToLabel(id, duration, this.viewerId)
+		},
+
+		/**
+		 * 控制标签高亮边框的显隐。
+		 * @param {number|string} id - 标签 ID
+		 * @param {boolean} visible - 是否显示高亮
+		 * @param {boolean} [highlightAnim=false] - 高亮时是否临时开启涟漪和弹跳动画
+		 */
+		setLabelHighlight(id, visible, highlightAnim) {
+			return overlayControls.setLabelHighlight(id, visible, highlightAnim, this.viewerId)
+		},
+
+		/**
+		 * 清除当前悬停的标签高亮。
+		 */
+		clearLabelHighlight() {
+			overlayControls.clearLabelHighlight(this.viewerId)
 		},
 
 
-		// ========== 生命周期 ==========
+		// ========== 基于 Structure 的模型控制 ==========
+
+		/**
+		 * 按 structureId 设置模型颜色
+		 * @param {string} structureId - PBS 结构 ID
+		 * @param {number|string} color - 颜色值
+		 * @param {number} [opacity=1] - 透明度
+		 * @returns {boolean}
+		 */
+		setColorByStructureId(structureId, color, opacity = 1) {
+			return structureControls.setColorByStructureId(structureId, color, this.viewerId, opacity)
+		},
+
+		/**
+		 * 按 structureId 清除模型颜色
+		 * @param {string} structureId - PBS 结构 ID
+		 * @returns {boolean}
+		 */
+		clearColorByStructureId(structureId) {
+			return structureControls.clearColorByStructureId(structureId, this.viewerId)
+		},
+
+		/**
+		 * 按 structureId 镂空模型（隐藏）
+		 * @param {string} structureId - PBS 结构 ID
+		 * @returns {boolean}
+		 */
+		hollowByStructureId(structureId) {
+			return structureControls.hollowByStructureId(structureId, this.viewerId)
+		},
+
+		/**
+		 * 按 structureId 填充模型（显示）
+		 * @param {string} structureId - PBS 结构 ID
+		 * @returns {boolean}
+		 */
+		fillModelByStructureId(structureId) {
+			return structureControls.fillModelByStructureId(structureId, this.viewerId)
+		},
+
+		/**
+		 * 按 structureId 隐藏模型
+		 * @param {string} structureId - PBS 结构 ID
+		 * @returns {boolean}
+		 */
+		hideByStructureId(structureId) {
+			return structureControls.hideByStructureId(structureId, this.viewerId)
+		},
+
+		/**
+		 * 按 structureId 显示模型
+		 * @param {string} structureId - PBS 结构 ID
+		 * @returns {boolean}
+		 */
+		showByStructureId(structureId) {
+			return structureControls.showByStructureId(structureId, this.viewerId)
+		},
+
+		/**
+		 * 按 structureCode 设置模型颜色
+		 * @param {string} structureCode - PBS 结构 Code
+		 * @param {number|string} color - 颜色值
+		 * @param {number} [opacity=1] - 透明度
+		 * @returns {boolean}
+		 */
+		setColorByStructureCode(structureCode, color, opacity = 1) {
+			return structureControls.setColorByStructureCode(structureCode, color, this.viewerId, opacity)
+		},
+
+		/**
+		 * 按 structureCode 清除模型颜色
+		 * @param {string} structureCode - PBS 结构 Code
+		 * @returns {boolean}
+		 */
+		clearColorByStructureCode(structureCode) {
+			return structureControls.clearColorByStructureCode(structureCode, this.viewerId)
+		},
+
+		/**
+		 * 按 structureCode 镂空模型（隐藏）
+		 * @param {string} structureCode - PBS 结构 Code
+		 * @returns {boolean}
+		 */
+		hollowByStructureCode(structureCode) {
+			return structureControls.hollowByStructureCode(structureCode, this.viewerId)
+		},
+
+		/**
+		 * 按 structureCode 填充模型（显示）
+		 * @param {string} structureCode - PBS 结构 Code
+		 * @returns {boolean}
+		 */
+		fillModelByStructureCode(structureCode) {
+			return structureControls.fillModelByStructureCode(structureCode, this.viewerId)
+		},
+
+		/**
+		 * 按 structureCode 隐藏模型
+		 * @param {string} structureCode - PBS 结构 Code
+		 * @returns {boolean}
+		 */
+		hideByStructureCode(structureCode) {
+			return structureControls.hideByStructureCode(structureCode, this.viewerId)
+		},
+
+		/**
+		 * 按 structureCode 显示模型
+		 * @param {string} structureCode - PBS 结构 Code
+		 * @returns {boolean}
+		 */
+		showByStructureCode(structureCode) {
+			return structureControls.showByStructureCode(structureCode, this.viewerId)
+		},
+
+		// ========== 内部方法 ==========
+
+		/**
+		 * 按名称填充结构树
+		 * @param model 
+		 */
+		_fillStructureMap(model) {
+			if (!model) return
+			const traverse = (obj) => {
+				if (!obj) return
+				const name = obj.name
+				if (name && this.pbs.oriStructureNameMap[name]) {
+					const structure = this.pbs.oriStructureNameMap[name]
+					// 查找模型并将模型信息添加到结构体中
+					const info = this.findPartByName(name)
+					structure.ModelInfo = info
+					this.structureMap[structure.StructureId] = structure
+					this.structureCodeMap[structure.Identify.Code] = structure
+					this.structureNameMap[structure.Identify.Name] = structure
+				}
+				if (obj.children?.length > 0) {
+					for (const child of obj.children) {
+						traverse(child)
+					}
+				}
+			}
+			traverse(model)
+		},
+		
+		// ========== 内部方法 ==========
 
 		/**
 		 * 销毁查看器，释放所有 GPU 资源与 DOM 监听。
@@ -376,11 +697,13 @@ export default defineComponent({
 			this.loading = false
 			this.loadingText = ''
 		},
+
 	},
 })
 </script>
 
-<style>
+<style lang="scss">
+@import '../../styles/index.scss';
 .viewer-panel {
 	position: relative;
 }
