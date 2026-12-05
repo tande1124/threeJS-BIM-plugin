@@ -17,7 +17,6 @@ import { BimViewerController } from '../../core/viewer/BimViewerController'
 import { bimControls } from '../../exports/bimControls'
 import { overlayControls } from '../../exports/overlayControls'
 import { registerViewer, unregisterViewer } from '../../exports/internal/viewerRegistry'
-import { loadSceneByCode, loadPbsStructure } from '../../services/index'
 import { structureControls } from '../../exports/structureControls'
 import CoordinatePicker from '../common/CoordinatePicker.vue'
 
@@ -27,9 +26,6 @@ export default defineComponent({
 	emits: ['ready', 'gltf-pick', 'label-click', 'model-loaded', 'error'],
 	props: {
 		viewerId: { type: String, default: 'ins-bim-plus-viewer' },
-		sceneCode: { type: String, default: '' },   // 场景编码
-		structureId: { type: String, default: '' }, // 根节点structureId，没有则加载全部pbs节点树
-		stage: { type: Number, default: 4 }, // 模型阶段
 		pbsTreeData: Object,
 	},
 	data() {
@@ -88,15 +84,9 @@ export default defineComponent({
 			registerViewer(this.viewerId, this.controller)
 
 
-			// 加载 PBS 结构树并构建映射表
-			const pbs = await loadPbsStructure({
-				orgId: this.$userInfo.OrgId,
-				structureId: this.structureId,
-				stage: this.stage,
-				pbsTreeData: this.pbsTreeData,
-			})
+			// PBS 结构树由外部通过 pbsTreeData 传入，未传入时不做结构映射
+			const pbs = this.pbsTreeData || null
 			this.pbs = pbs
-			console.log('PBS 结构树', pbs)
 			this.structureMap = {}         // 实际加载的数据
 			this.structureCodeMap = {}
 			this.structureNameMap = {}
@@ -107,26 +97,7 @@ export default defineComponent({
 
 
 			this.loading = false
-			if (this.sceneCode) {
-				await this.loadScene()
-			}
 			this.$emit('ready', this.controller)
-		},
-
-		/** 根据场景编码加载场景（委托给 services/loadSceneByCode） */
-		async loadScene() {
-			const vid = this.viewerId
-			await loadSceneByCode(this.sceneCode, {
-				viewerId: vid,
-				showLoading: (text) => this.showLoading(text),
-				hideLoading: () => this.hideLoading(),
-				onModelLoaded: (id, url, model) => {
-					this._fillStructureMap(model)
-					bimControls.refreshSceneShadows(vid)
-					this.$emit('model-loaded', { id, url })
-				},
-				onError: (msg) => this.$message.error(msg),
-			})
 		},
 
 
@@ -661,7 +632,7 @@ export default defineComponent({
 		 * @param model 
 		 */
 		_fillStructureMap(model) {
-			if (!model) return
+			if (!model || !this.pbs?.oriStructureNameMap) return
 			const traverse = (obj) => {
 				if (!obj) return
 				const name = obj.name

@@ -1,11 +1,11 @@
 <template>
     <div class="bim-plus-container">
         <!-- 场景A -->
-        <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :sceneCode="code" @model-loaded="onModelLoaded"
-            @error="onError" @gltf-pick="onPartClick" @label-click="onLabelClick" />
+        <!-- <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :sceneCode="code" @model-loaded="onModelLoaded"
+            @error="onError" @gltf-pick="onPartClick" @label-click="onLabelClick" /> -->
         <!-- 场景B -->
-        <!-- <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :viewerId="'ins-bim-viewer-twin'"
-            @ready="(ctrl) => onReady(ctrl, 'bimViewer')" @gltf-pick="onPartClick" @label-click="onLabelClick" /> -->
+        <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :viewerId="'ins-bim-viewer-twin'"
+            @ready="(ctrl) => onReady(ctrl, 'bimViewer')" @gltf-pick="onPartClick" @label-click="onLabelClick" />
         <div class="toolbar">
             <div class="toolbar-group">
                 <el-button type="primary" size="small" @click="loadTilesets">加载地形</el-button>
@@ -60,6 +60,7 @@
 <script>
 import { createApp } from "vue";
 import * as THREE from 'three';
+import InsBimPlusViewer from "../components/InsBimViewer/index.vue";
 import PartInfoLabel from "./PartInfoLabel.vue";
 import ModelTree from "./ModelTree.vue";
 import ProjectTree from "./ProjectTree.vue";
@@ -75,13 +76,14 @@ import sceneConfig from '../config/scene-config'
 
 export default {
     components: {
+        InsBimPlusViewer,
         ModelTree,
         ProjectTree,
         EnvConfigPanel,
     },
     data() {
         return {
-            code: "BIM_RM",
+            code: "",
             tilesetSources: [
                 // {
                 //     id: "bd-tileset",
