@@ -68,6 +68,7 @@
 <script>
 import { createApp } from "vue";
 import * as THREE from 'three';
+import InsBimPlusViewer from "../components/InsBimViewer/index.vue";
 import PartInfoLabel from "./PartInfoLabel.vue";
 import ModelTree from "./ModelTree.vue";
 import ProjectTree from "./ProjectTree.vue";
@@ -93,7 +94,7 @@ export default {
     },
     data() {
         return {
-            code: "BIM_RM",
+            code: "",
             tilesetSources: [
                 // {
                 //     id: "bd-tileset",
