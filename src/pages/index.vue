@@ -74,7 +74,6 @@ import ModelTree from "./ModelTree.vue";
 import ProjectTree from "./ProjectTree.vue";
 import EnvConfigPanel from "./EnvConfigPanel.vue";
 import MaterialPanel from "./MaterialPanel.vue";
-import InsBimPlusViewer from "../components/InsBimViewer/index.vue";
 import {
     scenePositionToLonLat,
     gaussKrugerForward,
