@@ -71,6 +71,23 @@ export function lonLatHeightToEcef(longitude, latitude, height = 0) {
 }
 
 /**
+ * 解析标签位置：优先使用场景坐标 x/y/z，缺失时按经纬度高程换算。
+ * 两者同时提供时 x/y/z 优先，不再做 ECEF → 场景换算。
+ *
+ * @param {{ x?: number, y?: number, z?: number, longitude?: number, latitude?: number, altitude?: number }} item
+ * @param {THREE.Matrix4|null} ecefToScene - ECEF → 场景变换
+ * @returns {THREE.Vector3|null} 场景坐标；经纬度分支且无变换时返回 null
+ */
+export function resolveLabelPosition(item, ecefToScene) {
+  if (Number.isFinite(item.x) && Number.isFinite(item.y) && Number.isFinite(item.z)) {
+    return new THREE.Vector3(item.x, item.y, item.z)
+  }
+  if (!ecefToScene) return null
+  return lonLatHeightToEcef(item.longitude, item.latitude, item.altitude ?? 0)
+    .applyMatrix4(ecefToScene)
+}
+
+/**
  * 将 ECEF 地心地固坐标反算为经纬度 + 椭球体高（Bowring 迭代法）。
  *
  * 与 lonLatHeightToEcef 互逆，精度收敛至亚毫米级（通常 2-3 次迭代）。

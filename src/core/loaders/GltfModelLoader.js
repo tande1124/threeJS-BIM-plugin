@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
 import { disposeObject3D } from '../../utils/three-dispose'
+import { getRenderPreset } from '../../utils/render-level'
 import {
     createGeoReferenceMatrix,
     createEcefToSceneFromGeoInfo,
@@ -39,9 +40,15 @@ export class GltfModelLoader {
     pickPointerStart = new THREE.Vector2()
     /**
      * 点击是否触发「选中部件」（高亮 + 飞行聚焦）。
-     * 关闭后点击仍会回调 deps.onPick，只是不再选中，配准拖拽模式下使用。
+     * 关闭后点击不高亮、不飞行，是否回调 onPick 由 suppressPickEvent 决定。
      */
     clickPickEnabled = true
+    /**
+     * 是否抑制 onPick 回调（不影响射线拾取本身）。
+     * 关闭选中（clickPickEnabled=false）时若不抑制，仍会回调 onPick，
+     * 用于配准拖拽等需要命中信息但不想触发部件选中的场景。
+     */
+    suppressPickEvent = false
 
     // ---- 部件选中状态 ----
     /** 当前选中的部件对象（null 表示无选中） */
@@ -189,12 +196,16 @@ export class GltfModelLoader {
 
     /**
      * 开启/关闭「点击选中部件」。
-     * 关闭时点击仍会通过 deps.onPick 回调部件信息，但不再高亮、不再飞行聚焦，
-     * 用于配准拖拽模式：点模型只用来定位拖拽手柄，不触发部件选中。
+     * - enabled=true：正常拾取（高亮 + 飞行聚焦 + onPick 回调）。
+     * - enabled=false：不高亮、不飞行；suppressPickEvent 为 false 时仍回调 onPick
+     *   （配准拖拽需要命中信息）。
+     * - enabled=false 且 suppressPickEvent=true：点击完全不响应。
      * @param {boolean} enabled
+     * @param {boolean} [suppressPickEvent=false] - 是否抑制 onPick 回调
      */
-    setClickPickEnabled(enabled) {
+    setClickPickEnabled(enabled, suppressPickEvent = false) {
         this.clickPickEnabled = enabled !== false
+        this.suppressPickEvent = !!suppressPickEvent
         if (!this.clickPickEnabled) this.highlight(null)
     }
 
@@ -233,6 +244,83 @@ export class GltfModelLoader {
             }
         }
         return false
+    }
+
+    /**
+     * 按来源 ID 设置 GLB 模型的爆炸视图（拆解）距离。
+     *
+     * 以模型内第一个「含多个子节点」的层级作为部件层，每个部件沿
+     * 模型中心指向自身包围盒中心的方向外移；factor=0 时恢复原始位置。
+     * 首次调用时缓存部件基准位置与单位位移，后续拖动滑块只做平移。
+     *
+     * @param {string} sourceId - 模型来源 ID
+     * @param {number} factor - 拆解系数（0~1），0 为合拢状态
+     * @returns {boolean} 是否找到模型并应用
+     */
+    setDecomposeById(sourceId, factor) {
+        const model = this.root.children.find(
+            (child) => child.userData?.sourceId === sourceId,
+        )
+        if (!model) return false
+
+        let plan = model.userData._decomposePlan
+        if (!plan) {
+            plan = this._buildDecomposePlan(model)
+            if (!plan) return false
+            model.userData._decomposePlan = plan
+        }
+
+        const t = THREE.MathUtils.clamp(Number(factor) || 0, 0, 1)
+        const offset = plan.unitTravel * t
+        for (const item of plan.items) {
+            item.object.position.copy(item.base).addScaledVector(item.dir, offset)
+        }
+        return true
+    }
+
+    /**
+     * 生成拆解计划：确定部件层、整体中心与单位位移。
+     * @param {THREE.Object3D} model - 模型根节点（居中包装容器）
+     * @returns {{items: Array<{object: THREE.Object3D, base: THREE.Vector3, dir: THREE.Vector3}>, unitTravel: number}|null}
+     */
+    _buildDecomposePlan(model) {
+        // 包装层/glTF 场景根通常只有一个子节点，沿单子节点链下钻到第一个多子节点层级
+        let level = model
+        while (level.children.length === 1 && level.children[0].children.length > 0) {
+            level = level.children[0]
+        }
+        const parts = level.children
+        if (parts.length < 2) return null
+
+        // 统一换算到部件父节点坐标系，避免父节点旋转/缩放导致方向偏移
+        level.updateWorldMatrix(true, true)
+        const invLevel = level.matrixWorld.clone().invert()
+
+        const overall = new THREE.Box3()
+        const boxes = []
+        for (const part of parts) {
+            const box = new THREE.Box3().setFromObject(part)
+            if (box.isEmpty()) continue
+            box.applyMatrix4(invLevel)
+            boxes.push({ part, box })
+            overall.union(box)
+        }
+        if (boxes.length < 2) return null
+
+        const center = overall.getCenter(new THREE.Vector3())
+        const radius = overall.getBoundingSphere(new THREE.Sphere()).radius
+        const items = boxes.map(({ part, box }) => {
+            const dir = box.getCenter(new THREE.Vector3()).sub(center)
+            // 与整体中心重合的部件没有可用方向，改为竖直外移
+            if (dir.lengthSq() < 1e-12) dir.set(0, 1, 0)
+            return {
+                object: part,
+                base: part.position.clone(),
+                dir: dir.normalize(),
+            }
+        })
+
+        return { items, unitTravel: radius * 0.5 }
     }
 
     /**
@@ -700,8 +788,10 @@ export class GltfModelLoader {
 
     /** 提升模型纹理采样质量（各向异性 + 三线性过滤） */
     enhanceTextures(scene) {
-        const maxAnisotropy =
-            this.deps.renderer?.capabilities.getMaxAnisotropy?.() ?? 16
+        const maxAnisotropy = Math.min(
+            this.deps.renderer?.capabilities.getMaxAnisotropy?.() ?? 16,
+            getRenderPreset().anisotropy,
+        )
 
         // 标准 PBR 材质中可能包含纹理的属性列表
         const TEXTURE_KEYS = [
@@ -760,16 +850,21 @@ export class GltfModelLoader {
             return
         }
 
+        // 关闭选中且抑制事件时点击完全不响应：不拾取、不高亮、不飞行、不回调 onPick
+        if (!this.clickPickEnabled && this.suppressPickEvent) return
+
         const info = this.pick(this.pickCamera, this.clientToNdc(event, this.pickDomElement))
-        // 命中则高亮该部件并飞行聚焦，点击空白清除高亮。
-        // 拖拽模式下关闭选中，但仍把命中信息回调出去（用于定位拖拽手柄）。
+        // 命中则高亮该部件并飞行聚焦，点击空白清除高亮并回调 null。
         if (this.clickPickEnabled) {
             this.highlight(info?.object ?? null)
             if (info?.object) {
                 this.flyToObject(info.object)
             }
         }
-        this.deps.onPick?.(info, info ? { x: event.clientX, y: event.clientY } : null)
+        // 关闭选中但未抑制时仍回调 onPick（配准拖拽按命中点定位）
+        if (!this.suppressPickEvent) {
+            this.deps.onPick?.(info, info ? { x: event.clientX, y: event.clientY } : null)
+        }
     }
 
     clientToNdc(event, domElement) {

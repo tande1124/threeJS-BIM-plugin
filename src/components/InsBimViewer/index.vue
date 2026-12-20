@@ -17,19 +17,15 @@ import { BimViewerController } from '../../core/viewer/BimViewerController'
 import { bimControls } from '../../exports/bimControls'
 import { overlayControls } from '../../exports/overlayControls'
 import { registerViewer, unregisterViewer } from '../../exports/internal/viewerRegistry'
-import { loadSceneByCode, loadPbsStructure } from '../../services/index'
 import { structureControls } from '../../exports/structureControls'
 import CoordinatePicker from '../common/CoordinatePicker.vue'
 
 export default defineComponent({
 	name: 'InsBimPlusViewer',
 	components: { CoordinatePicker },
-	emits: ['ready', 'gltf-pick', 'label-click', 'model-loaded', 'error'],
+	emits: ['ready', 'gltf-pick', 'label-click', 'label-dblclick', 'model-loaded', 'error'],
 	props: {
 		viewerId: { type: String, default: 'ins-bim-plus-viewer' },
-		sceneCode: { type: String, default: '' },   // 场景编码
-		structureId: { type: String, default: '' }, // 根节点structureId，没有则加载全部pbs节点树
-		stage: { type: Number, default: 4 }, // 模型阶段
 		pbsTreeData: Object,
 	},
 	data() {
@@ -79,6 +75,10 @@ export default defineComponent({
 							this.flyToLabel(info.id)
 						}
 					},
+					onLabelDblClick: (info) => {
+						console.log('标签双击事件', info)
+						this.$emit('label-dblclick', info)
+					},
 				}),
 			)
 			// 仅挂载 DOM + 启动渲染循环，不加载任何环境配置
@@ -88,15 +88,9 @@ export default defineComponent({
 			registerViewer(this.viewerId, this.controller)
 
 
-			// 加载 PBS 结构树并构建映射表
-			const pbs = await loadPbsStructure({
-				orgId: this.$userInfo.OrgId,
-				structureId: this.structureId,
-				stage: this.stage,
-				pbsTreeData: this.pbsTreeData,
-			})
+			// PBS 结构树由外部通过 pbsTreeData 传入，未传入时不做结构映射
+			const pbs = this.pbsTreeData || null
 			this.pbs = pbs
-			console.log('PBS 结构树', pbs)
 			this.structureMap = {}         // 实际加载的数据
 			this.structureCodeMap = {}
 			this.structureNameMap = {}
@@ -107,26 +101,7 @@ export default defineComponent({
 
 
 			this.loading = false
-			if (this.sceneCode) {
-				await this.loadScene()
-			}
 			this.$emit('ready', this.controller)
-		},
-
-		/** 根据场景编码加载场景（委托给 services/loadSceneByCode） */
-		async loadScene() {
-			const vid = this.viewerId
-			await loadSceneByCode(this.sceneCode, {
-				viewerId: vid,
-				showLoading: (text) => this.showLoading(text),
-				hideLoading: () => this.hideLoading(),
-				onModelLoaded: (id, url, model) => {
-					this._fillStructureMap(model)
-					bimControls.refreshSceneShadows(vid)
-					this.$emit('model-loaded', { id, url })
-				},
-				onError: (msg) => this.$message.error(msg),
-			})
 		},
 
 
@@ -384,6 +359,16 @@ export default defineComponent({
 			return bimControls.removeModel(id, type, this.viewerId)
 		},
 
+		/**
+		 * 设置 GLB 模型的爆炸视图（拆解）距离。
+		 * @param {string} id - 模型来源 ID
+		 * @param {number} factor - 拆解系数（0~1），0 为合拢状态
+		 * @returns {boolean}
+		 */
+		decomposeModel(id, factor) {
+			return bimControls.decomposeModel(id, factor, this.viewerId)
+		},
+
 		/** 控制环境贴图是否启用 */
 		controlEnvEnabled(enabled) {
 			bimControls.controlEnvEnabled(enabled, this.viewerId)
@@ -407,6 +392,15 @@ export default defineComponent({
 		 */
 		setModelVisibleByType(type, visible) {
 			bimControls.setModelVisibleByType(type, visible, this.viewerId)
+		},
+
+		/**
+		 * 按类型获取已加载模型的基本信息（名称、显隐、透明度）。
+		 * @param {'3dtiles'|'glb'|'gltf'} type - 模型类型
+		 * @returns {Array<{ id: string, name: string, visible: boolean, opacity: number, type: string }>}
+		 */
+		getModelsInfoByType(type) {
+			return bimControls.getModelsInfoByType(type, this.viewerId)
 		},
 
 		/**
@@ -661,7 +655,7 @@ export default defineComponent({
 		 * @param model 
 		 */
 		_fillStructureMap(model) {
-			if (!model) return
+			if (!model || !this.pbs?.oriStructureNameMap) return
 			const traverse = (obj) => {
 				if (!obj) return
 				const name = obj.name

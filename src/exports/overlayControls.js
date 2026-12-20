@@ -105,8 +105,11 @@ const overlayControls = {
 	 * @param {Array} config.list - 标签列表
 	 * @param {string|number} config.list[].id - 唯一 ID
 	 * @param {string} config.list[].text - 显示文本
-	 * @param {number} config.list[].longitude - 经度
-	 * @param {number} config.list[].latitude - 纬度
+	 * @param {number} [config.list[].x] - 场景 X 坐标（x/y/z 同时为数字时优先，跳过经纬度换算）
+	 * @param {number} [config.list[].y] - 场景 Y 坐标
+	 * @param {number} [config.list[].z] - 场景 Z 坐标
+	 * @param {number} [config.list[].longitude] - 经度（未提供 x/y/z 时必填）
+	 * @param {number} [config.list[].latitude] - 纬度（未提供 x/y/z 时必填）
 	 * @param {number} [config.list[].altitude=0] - 海拔高度
 	 * @param {Object} [config.list[].style] - 条目级样式覆盖
 	 * @param {string} [viewerId]

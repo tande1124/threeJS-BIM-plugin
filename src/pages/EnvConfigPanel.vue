@@ -1,6 +1,6 @@
 <!-- BIM 参数设置面板（合并：地图配准 + 环境设置 + 显示设置） -->
 <template>
-  <div v-if="visible" class="env-config-panel">
+  <div v-show="visible" class="env-config-panel">
     <div class="panel-header">
       <span class="panel-title">参数设置</span>
       <el-button type="info" link @click="close">
@@ -114,7 +114,7 @@
 
         <!-- ====== Tab 3: 其他 ====== -->
         <el-tab-pane label="其他" name="other">
-          <el-form size="small" label-width="72px" @submit.prevent>
+          <el-form size="small" label-width="80px" @submit.prevent>
             <div class="cal-section">显示设置</div>
             <el-form-item label="双透视">
               <el-switch v-model="displayForm.dualPass" @change="handleDisplayChange('dualPass', $event)" />
@@ -123,8 +123,24 @@
               <el-switch v-model="displayForm.doubleSided" @change="handleDisplayChange('doubleSided', $event)" />
             </el-form-item>
             <el-form-item v-if="has3dTiles" label="地形">
-              <el-slider v-model="displayForm.tileOpacity" style="margin: 0 10px; width: 70%;" :min="0" :max="100" :step="1" @input="handleTileOpacity" />
+              <el-slider v-model="displayForm.tileOpacity" style="margin: 0 10px; width: 40%;" :min="0" :max="100" :step="1" @input="handleTileOpacity" />
             </el-form-item>
+            <el-form-item v-if="hasModels" label="BIM">
+              <el-slider v-model="displayForm.modelOpacity" style="margin: 0 10px; width: 40%;" :min="0" :max="100" :step="1" @input="handleModelOpacity" />
+            </el-form-item>
+
+            <div class="cal-section">遮挡白边</div>
+            <el-form-item label="启用">
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <el-switch v-model="displayForm.occludedSilhouette" :disabled="displayForm.dualPass"
+                  @change="handleOccludedSilhouette" />
+                <span v-if="displayForm.dualPass" class="form-hint">双透视模式下 BIM 本就叠加在地形上，无需白边</span>
+              </div>
+            </el-form-item>
+            <div v-if="displayForm.occludedSilhouette && !displayForm.dualPass" class="form-hint"
+              style="margin: -2px 0 6px 80px;">
+              BIM 实体正常显示；被地形挡住的部分以外廓细白线显示
+            </div>
           </el-form>
 
           <el-form size="small" label-width="80px" @submit.prevent>
@@ -179,10 +195,13 @@ const DEFAULT_DISPLAY = {
   dualPass: false,
   doubleSided: false,
   tileOpacity: 100,
+  modelOpacity: 100,
   globalOutline: false,
   outlineColor: '#ffffff',
   outlineThreshold: 35,
   outlineOpacity: 50,
+  // 遮挡白边：BIM 实体正常显示，被地形遮挡的部分以外廓细白线显示
+  occludedSilhouette: false,
 }
 
 function deepClone(obj) {
@@ -215,6 +234,7 @@ export default {
     return {
       visible: false,
       has3dTiles: false,
+      hasModels: false,
       showLightHelper: false,
       activeTab: 'calibration',
       _bimViewer: null,
@@ -234,9 +254,14 @@ export default {
       this.showLightHelper = false
       this.activeTab = options.defaultTab || 'calibration'
 
-      // 检测是否已加载 3D Tiles
+      // 检测是否已加载 3D Tiles / GLB 模型
       const ctrl = bimViewer?.controller
-      this.has3dTiles = !!(ctrl?.tileModelLoader?.tilesets?.length)
+      this.has3dTiles = !!(ctrl?.tileModelLoader?.tilesRenderers?.length)
+      this.hasModels = !!(ctrl?.getGltfModelLoader?.()?.root?.children?.length)
+
+      // 同步 viewer 当前的遮挡白边状态
+      this.displayForm.occludedSilhouette =
+        bimControls.getOccludedSilhouette?.() ?? this.displayForm.occludedSilhouette
 
       // 加载环境配置（优先 viewer 当前值，其次本地 scene-config）
       const src = bimControls.getEnvConfig?.() ?? sceneConfig?.envConfig
@@ -282,6 +307,16 @@ export default {
     /** 地形透明度 */
     handleTileOpacity(val) {
       bimControls.setTilesOpacity?.(val / 100)
+    },
+
+    /** 模型透明度（材质自带透明度的构件不受影响） */
+    handleModelOpacity(val) {
+      bimControls.setModelsOpacity?.(val / 100)
+    },
+
+    /** 遮挡白边开关 */
+    handleOccludedSilhouette(val) {
+      bimControls.setOccludedSilhouette?.(val)
     },
 
     /** 全局描边 */
@@ -348,6 +383,10 @@ export default {
         if (this._originalDisplay.tileOpacity !== undefined) {
           bimControls.setTilesOpacity?.(this._originalDisplay.tileOpacity / 100)
         }
+        if (this._originalDisplay.modelOpacity !== undefined) {
+          bimControls.setModelsOpacity?.(this._originalDisplay.modelOpacity / 100)
+        }
+        bimControls.setOccludedSilhouette?.(this._originalDisplay.occludedSilhouette ?? false)
         bimControls.setGlobalOutline?.(this._originalDisplay.globalOutline ?? false)
         if (this._originalDisplay.globalOutline) {
           bimControls.refreshOutline?.({

@@ -9,6 +9,12 @@
 export default {
 
   /**
+   * 渲染性能档位：high / medium / low，缺省 medium
+   * 档位由 utils/render-level.js 的预设表决定
+   */
+  renderLevel: 'medium',
+
+  /**
    * 环境配置（天空/HDR/光照/曝光）
    */
   envConfig: {

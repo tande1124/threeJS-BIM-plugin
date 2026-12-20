@@ -1,11 +1,12 @@
 <template>
     <div class="bim-plus-container">
         <!-- 场景A -->
-        <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :sceneCode="code" @model-loaded="onModelLoaded"
-            @error="onError" @gltf-pick="onPartClick" @label-click="onLabelClick" />
+        <!-- <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :sceneCode="code" @model-loaded="onModelLoaded"
+            @error="onError" @gltf-pick="onPartClick" @label-click="onLabelClick"
+            @label-dblclick="onLabelDblClick" /> -->
         <!-- 场景B -->
-        <!-- <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :viewerId="'ins-bim-viewer-twin'"
-            @ready="(ctrl) => onReady(ctrl, 'bimViewer')" @gltf-pick="onPartClick" @label-click="onLabelClick" /> -->
+        <InsBimPlusViewer class="bim-viewer" ref="bimViewer" :viewerId="'ins-bim-viewer-twin'"
+            @ready="(ctrl) => onReady(ctrl, 'bimViewer')" @gltf-pick="onPartClick" @label-click="onLabelClick" />
         <div class="toolbar">
             <div class="toolbar-group">
                 <el-button type="primary" size="small" @click="loadTilesets">加载地形</el-button>
@@ -14,22 +15,25 @@
                 <el-button type="primary" size="small" @click="loadLabels">加载标签</el-button>
                 <el-button type="primary" size="small" plain @click="loadGeoJSON">施工布置图</el-button>
             </div>
-
             <div class="toolbar-group">
                 <el-button type="warning" size="small" @click="openConfigPanel">参数设置</el-button>
                 <el-button type="warning" size="small" @click="setSceneCoordinate">场景配准</el-button>
             </div>
             <div class="toolbar-group">
-                <el-button type="success" size="small" @click="getModelInfo">模型信息</el-button>
+              
+                <el-button type="danger" size="small" @click="setOrbitConstraint">锁定视角</el-button>
                 <el-button type="success" size="small" @click="resetView">回归视角</el-button>
                 <el-button type="success" size="small" @click="flyToTileset">定位地形</el-button>
-                <el-button type="success" size="small" @click="flyToModel">定位模型</el-button>
-                <el-button type="success" size="small" @click="setModelMaterial">模型材质</el-button>
-                <el-button type="success" size="small" @click="resetMaterial">重置材质</el-button>
-
             </div>
             <div class="toolbar-group">
+                <el-button type="success" size="small" @click="flyToModel">定位模型</el-button>
+                <el-button type="success" size="small" @click="getModelInfo">模型信息</el-button>
                 <el-button type="danger" size="small" @click="deleteModel">删除模型</el-button>
+            </div>
+              <div class="toolbar-group">
+                分解
+                <el-slider v-model="decomposeModel" :min="0" :max="1" :step="0.1" :show-tooltip="false"
+                    style="width: 120px" />
             </div>
         </div>
 
@@ -49,11 +53,15 @@
                 <el-button type="info" link @click="showModelTree = false">关闭</el-button>
             </div>
             <div class="panel-body">
-                <ModelTree :node="modelTreeData" :bimViewer="$refs.bimViewer" />
+                <ModelTree :node="modelTreeData" :bimViewer="$refs.bimViewer" @part-click="onTreePartClick" />
             </div>
         </div>
         <EnvConfigPanel ref="configPanel" @close="onConfigPanelClose" @geo-change="onCalibrationGeoChange"
             @dragging-changed="onCalibrationDraggingChanged" />
+        <MaterialPanel ref="materialPanel" :visible="showMaterialPanel" :part-names="materialPartNames"
+            :selected-name="materialSelectedName" :model-id="gltfSources[0]?.id || ''"
+            :model-name="gltfSources[0]?.name || ''" viewer-id="ins-bim-viewer-twin" @close="showMaterialPanel = false"
+            @material-save="onMaterialSave" />
     </div>
 </template>
 
@@ -64,6 +72,8 @@ import PartInfoLabel from "./PartInfoLabel.vue";
 import ModelTree from "./ModelTree.vue";
 import ProjectTree from "./ProjectTree.vue";
 import EnvConfigPanel from "./EnvConfigPanel.vue";
+import MaterialPanel from "./MaterialPanel.vue";
+import InsBimPlusViewer from "../components/InsBimViewer/index.vue";
 import {
     scenePositionToLonLat,
     gaussKrugerForward,
@@ -75,9 +85,11 @@ import sceneConfig from '../config/scene-config'
 
 export default {
     components: {
+        InsBimPlusViewer,
         ModelTree,
         ProjectTree,
         EnvConfigPanel,
+        MaterialPanel,
     },
     data() {
         return {
@@ -152,11 +164,25 @@ export default {
             showModelTree: false, // 是否显示模型树面板
             showProjectTree: false, // 是否显示工程列表面板
             showConfigPanel: false,
+            showMaterialPanel: false, // 是否显示部件材质面板
+            materialPartNames: [], // 材质编辑目标部件名称
+            materialSelectedName: '', // 材质编辑当前选中部件
+            materialState: [], // 材质编辑结果（供宿主持久化）
 
-            originGeoOrigin: null
+            originGeoOrigin: null,
+            isLocked: false,
+            decomposeModel: 0, // 指定 GLB 模型的拆解系数（0~1）
         };
     },
     created() { },
+    watch: {
+        // 拖动滑块实时调整指定 GLB 模型的拆解距离
+        decomposeModel(val) {
+            const id = this.gltfSources[0]?.id;
+            if (!id || !this.$refs.bimViewer) return;
+            this.$refs.bimViewer.decomposeModel(id, val);
+        },
+    },
     methods: {
         // 场景就绪后，给触发的那个 viewer 应用环境配置
         async onReady(controller, refName) {
@@ -165,8 +191,11 @@ export default {
             v.applyEnvConfig(this.envConfig);
         },
         onModelLoaded() {
-
-
+            // 模型加载/重载后按当前滑块值恢复拆解状态
+            const id = this.gltfSources[0]?.id;
+            if (id && this.decomposeModel > 0 && this.$refs.bimViewer) {
+                this.$refs.bimViewer.decomposeModel(id, this.decomposeModel);
+            }
         },
         onError({ type, error }) { },
         onPartClick(info) {
@@ -225,6 +254,11 @@ export default {
             this.$refs.projectTreeRef?.selectNode(info.id);
         },
 
+        onLabelDblClick(info) {
+            if (!info) return;
+            console.log('文本标签双击', info);
+        },
+
         async loadTilesets() {
             if (!this.$refs.bimViewer) return;
             this.$refs.bimViewer.showLoading('正加载地形…');
@@ -266,7 +300,15 @@ export default {
                 labelHeight: 0, // 图标离地高度
                 rippleEnabled: false, // 底部涟漪开关（原 ripple）
                 showName: true, // 是否显示名称牌
-                nameTagStyle: "stacked", // 名称牌样式：bubble / glow / plaque / stacked
+                nameTagStyle: 'bubble',
+                nameTagFontSize: 40,
+                nameTagPadding: [20, 30],
+                nameTagBgColor: ['#003C96', '#007AFF'],
+                nameTagBorderColor: '#fff',
+                nameTagBorderWidth: 1,
+                nameTagTextColor: '#fff',
+                emissiveBoost: 0.3,
+
                 nameTagHeight: 1.3, // 名称牌偏移距离
                 nameTagScale: 0.8, // 名称牌大小
                 nameTagRot: 0, // 名称牌旋转角度（度）
@@ -296,7 +338,14 @@ export default {
                         latitude: 30.19444741,
                         altitude: 2858.25,
                         status: "offline",
-                    }
+                    },
+                     {
+                        id: "0-4-3",
+                        name: "监控点",
+                        x: -2.272,
+                        y: -7.649,
+                        z: -295.279
+                    },
                 ]
             }
 
@@ -306,8 +355,9 @@ export default {
             const securityConfig = {
                 type: "security",
                 opts: {
+                    model: "L01",
                     ...params,
-                    image: "./img/label/haz_chem.jpg", // 图标图片 URL
+                    // image: "./img/label/haz_chem.jpg", // 图标图片 URL
                 },
                 list: [
                     {
@@ -334,8 +384,9 @@ export default {
                 fillOpacity: 1,
                 lineWidth: 2,
                 clampToGround: false,
-                showLabels: false,
-                height: 4000
+                showLabels: true,
+                height: 4000,
+                labelMaxDistance: 1000
             });
 
 
@@ -347,6 +398,7 @@ export default {
                 fillOpacity: 0.4,
                 lineWidth: 2,
                 clampToGround: false,
+                showLabels: true,
                 height: 4000,
                 labelMaxDistance: 2000
             });
@@ -424,8 +476,14 @@ export default {
             if (!id || !this.$refs.bimViewer) return;
             this.$refs.bimViewer.flyToModel(id, 3000, "glb");
         },
+        // 锁定视角
+        setOrbitConstraint() {
+            bimControls.setOrbitConstraint(true)
+        },
         // 重置视图
-        resetView() {
+        async resetView() {
+            this.isLocked = !this.isLocked;
+            await bimControls.setOrbitConstraint(false)
             if (!this.$refs.bimViewer) return;
 
             const view = window._cameraConfig || {
@@ -480,6 +538,7 @@ export default {
         /** 打开参数设置面板 */
         openConfigPanel(defaultTab) {
             this.showConfigPanel = !this.showConfigPanel;
+            if (this.showConfigPanel) this.showMaterialPanel = false;
             if (this.showConfigPanel) {
                 this.$nextTick(() => {
                     const panel = this.$refs.configPanel;
@@ -494,6 +553,19 @@ export default {
         // 配准参数面板关闭
         onConfigPanelClose() {
             this.showConfigPanel = false;
+        },
+
+        /** 模型树点击节点：按部件名称设置材质编辑目标并打开面板 */
+        onTreePartClick({ name }) {
+            if (!name) return;
+            this.materialPartNames = [name];
+            this.materialSelectedName = name;
+            this.showMaterialPanel = true;
+            this.showConfigPanel = false;
+        },
+        /** 材质变更结果（供宿主持久化 materialConfig） */
+        onMaterialSave(stateArray) {
+            this.materialState = stateArray;
         },
 
         // 配准参数变更
@@ -561,17 +633,6 @@ export default {
             if (!panel || !ctrl) return;
             const geo = this._readModelGeoOrigin(ctrl);
             if (geo) panel.currentGeoOrigin = { ...geo };
-        },
-
-
-        setModelMaterial() {
-            if (!this.$refs.bimViewer) return;
-            this.$refs.bimViewer.setPartMaterial('引水工程', 'm29');
-        },
-        // 测试根据名称设置材质
-        resetMaterial() {
-            if (!this.$refs.bimViewer) return;
-            this.$refs.bimViewer.setPartMaterial('引水工程', '');
         }
     },
 };
@@ -599,6 +660,7 @@ body,
     flex: 1;
     min-width: 0;
     height: 100%;
+     background: linear-gradient(180deg, #0B1F31 0%, #045080 100%) !important;
 }
 
 .toolbar {
@@ -658,8 +720,8 @@ body,
 
 .model-tree-panel {
     position: absolute;
-    top: 60px;
-    right: 10px;
+    top: 70px;
+    left: 10px;
     width: 300px;
     max-height: calc(100% - 80px);
     background: rgba(255, 255, 255, 0.95);

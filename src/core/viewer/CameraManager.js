@@ -59,9 +59,7 @@ export class CameraManager {
         this.controls.maxDistance = 50000
         this.controls.target.set(0, 0, 0)
 
-        // 限制俯仰角，防止相机转到地形下方看到穿透天空
-        // this.controls.minPolarAngle = 0              // 正上方俯视
-        // this.controls.maxPolarAngle = Math.PI * 0.5  // 略低于水平线，禁止从下方仰视
+        // 环绕视角默认不限制，需要时由 setOrbitConstraint() 开启
 
         // 用户手动操作后禁止后续自动聚焦覆盖视角
         this.controls.addEventListener('start', () => {
@@ -80,6 +78,88 @@ export class CameraManager {
     resize(width, height) {
         this.camera.aspect = width / height
         this.camera.updateProjectionMatrix()
+    }
+
+    // ========== 视角约束 ==========
+
+    /**
+     * 开启/关闭环绕视角约束（把视角锁定在模型范围内）。
+     * 开启后：相机绕模型 360° 自由旋转；平移可用但 target 被夹紧在模型范围内（clampPan）；
+     * 俯仰角受限、缩放距离收紧。默认（不调用本方法）完全不受限。
+     *
+     * @param {boolean} enabled - 是否启用约束
+     * @param {object} [options]
+     * @param {number} [options.min=0] - 最小极角（0 = 正上方俯视）
+     * @param {number} [options.max=Math.PI*0.4] - 最大极角（略低于水平线，禁止从下方仰视）
+     * @param {number} [options.azimuthSpan=Infinity] - 方位角范围；默认不限制（360° 自由水平旋转）
+     * @param {number} [options.radius] - 场景包围球半径；缺省按当前轨道距离估算
+     * @param {number} [options.maxDistanceFactor=1.8] - 最远距离 = radius × 该系数（收紧缩放）
+     * @param {{x?: number, y?: number, z?: number}} [options.center] - 平移夹紧中心（模型中心）；缺省用当前 target
+     */
+    setOrbitConstraint(enabled, options = {}) {
+        const {
+            min = 0,
+            max = Math.PI * 0.4,
+            azimuthSpan = Infinity,
+            radius = null,
+            maxDistanceFactor = 1.8,
+            center = null,
+        } = options
+
+        if (enabled) {
+            // 1. 限制俯仰角（0 = 正上方俯视，Math.PI = 正下方俯视）
+            this.controls.minPolarAngle = min
+            this.controls.maxPolarAngle = max
+            // 2. 方位角默认不限制，可 360° 绕模型水平旋转
+            this.controls.minAzimuthAngle = -azimuthSpan
+            this.controls.maxAzimuthAngle = azimuthSpan
+            // 3. 收紧缩放距离（radius 缺省时按当前轨道距离估算）
+            const sphereR = radius ?? this.camera.position.distanceTo(this.controls.target)
+            this._savedMaxDistance = this.controls.maxDistance
+            this.controls.maxDistance = Math.max(sphereR * maxDistanceFactor, this.controls.minDistance)
+            // 4. 平移夹紧：允许平移，但 target 始终限制在模型范围内（参照 clampPan 写法）
+            this._panCenter = center
+                ? new THREE.Vector3(center.x ?? 0, center.y ?? 0, center.z ?? 0)
+                : this.controls.target.clone()
+            this._panR = sphereR
+            if (!this._clampPanBound) {
+                this._clampPanBound = () => this._clampPan()
+            }
+            this.controls.addEventListener('change', this._clampPanBound)
+            this._clampPan()
+        } else {
+            this.controls.minPolarAngle = 0
+            this.controls.maxPolarAngle = Math.PI
+            this.controls.minAzimuthAngle = -Infinity
+            this.controls.maxAzimuthAngle = Infinity
+            // 还原开启前保存的缩放上限
+            if (this._savedMaxDistance !== undefined) {
+                this.controls.maxDistance = this._savedMaxDistance
+                this._savedMaxDistance = undefined
+            }
+            // 移除平移夹紧监听
+            if (this._clampPanBound) {
+                this.controls.removeEventListener('change', this._clampPanBound)
+            }
+            this._panCenter = null
+        }
+
+        // 立即收敛当前视角，避免开启/关闭后停在越界位置
+        this.controls.update()
+    }
+
+    /**
+     * 平移夹紧：把 controls.target 限制在模型范围内（LCJ portol clampPan 同款系数）。
+     * x/z 左右各 panR×0.45，y 下探 0.15 / 上抬 0.5。
+     */
+    _clampPan() {
+        if (!this._panCenter) return
+        const t = this.controls.target
+        const c = this._panCenter
+        const r = this._panR
+        t.x = Math.min(Math.max(t.x, c.x - r * 0.45), c.x + r * 0.45)
+        t.z = Math.min(Math.max(t.z, c.z - r * 0.45), c.z + r * 0.45)
+        t.y = Math.min(Math.max(t.y, c.y - r * 0.15), c.y + r * 0.5)
     }
 
     // ========== 聚焦 ==========
@@ -279,6 +359,9 @@ export class CameraManager {
     /** 释放定时器与控制器资源 */
     dispose() {
         window.clearTimeout(this.fitTimerId)
+        if (this._clampPanBound) {
+            this.controls.removeEventListener('change', this._clampPanBound)
+        }
         this.controls.dispose()
     }
 }

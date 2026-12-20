@@ -1,0 +1,777 @@
+{
+	"version": 1,
+	"categories": {
+		"solid": [
+			{
+				"id": "m1",
+				"color": "#cccccc",
+				"name": "默认灰白"
+			},
+			{
+				"id": "m2",
+				"color": "#ffffff",
+				"name": "纯白"
+			},
+			{
+				"id": "m3",
+				"color": "#000000",
+				"name": "纯黑"
+			},
+			{
+				"id": "m4",
+				"color": "#808080",
+				"name": "中灰"
+			},
+			{
+				"id": "m5",
+				"color": "#ff2222",
+				"name": "红色"
+			},
+			{
+				"id": "m6",
+				"color": "#ff8800",
+				"name": "橙色"
+			},
+			{
+				"id": "m7",
+				"color": "#ffcc00",
+				"name": "黄色"
+			},
+			{
+				"id": "m8",
+				"color": "#22cc44",
+				"name": "绿色"
+			},
+			{
+				"id": "m9",
+				"color": "#2288ff",
+				"name": "蓝色磨砂"
+			},
+			{
+				"id": "m10",
+				"color": "#00bbdd",
+				"name": "青色"
+			},
+			{
+				"id": "m11",
+				"color": "#8844ff",
+				"name": "紫色"
+			},
+			{
+				"id": "m12",
+				"color": "#ff44aa",
+				"name": "粉色"
+			},
+			{
+				"id": "m13",
+				"color": "#8a5a2b",
+				"name": "棕色"
+			},
+			{
+				"id": "m14",
+				"color": "#44dd88",
+				"name": "绿色光泽"
+			},
+			{
+				"id": "m68",
+				"color": "#a3d900",
+				"name": "青柠"
+			},
+			{
+				"id": "m69",
+				"color": "#44aaff",
+				"name": "天蓝"
+			},
+			{
+				"id": "m70",
+				"color": "#3355ee",
+				"name": "靛蓝"
+			},
+			{
+				"id": "m71",
+				"color": "#cc44ff",
+				"name": "品红"
+			}
+		],
+		"tex": [
+			{
+				"id": "m40",
+				"color": "#b0b0b0",
+				"name": "水泥地",
+				"textureDataURL": "textures/concrete floor.jpg",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m111",
+				"color": "#b0b0b0",
+				"name": "道路",
+				"textureDataURL": "textures/street.jpg",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m112",
+				"color": "#b0b0b0",
+				"name": "混泥土1",
+				"textureDataURL": "textures/concrete_1.jpg",
+				"tileX": 1,
+				"tileY": 1,
+				"roughness": 0.5,
+				"transparent": false
+			},
+			{
+				"id": "m113",
+				"color": "#b0b0b0",
+				"name": "混泥土2",
+				"textureDataURL": "textures/concrete_2.jpg",
+				"tileX": 1,
+				"tileY": 1,
+				"roughness": 0.5,
+				"transparent": false
+			},
+			{
+				"id": "m41",
+				"color": "#5a8a42",
+				"name": "草皮",
+				"textureDataURL": "textures/grass.jpg",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m42",
+				"color": "#6e5234",
+				"name": "泥巴",
+				"textureDataURL": "textures/mud_1.png",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m43",
+				"color": "#6e5234",
+				"name": "泥巴2",
+				"textureDataURL": "textures/mud_2.png",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m44",
+				"color": "#c4b282",
+				"name": "砂砾石",
+				"textureDataURL": "textures/gravel.jpg",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m45",
+				"color": "#a0a0a0",
+				"name": "碎石",
+				"textureDataURL": "textures/crushed_stone_1.jpg",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m46",
+				"color": "#a0a0a0",
+				"name": "碎石2",
+				"textureDataURL": "textures/crushed_stone_2.png",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": false
+			},
+			{
+				"id": "m114",
+				"color": "#b0b0b0",
+				"name": "干砌石",
+				"textureDataURL": "textures/stone wall.jpg",
+				"tileX": 1,
+				"tileY": 1,
+				"roughness": 0.5,
+				"transparent": false
+			},
+			{
+				"id": "m47",
+				"color": "#ffffff",
+				"name": "水面",
+				"textureDataURL": "textures/water.png",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 0.25,
+				"transparent": true
+			},
+			{
+				"id": "m48",
+				"color": "#ffffff",
+				"name": "栏杆",
+				"textureDataURL": "textures/railing.png",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 0.5,
+				"transparent": true
+			},
+			{
+				"id": "m49",
+				"color": "#ffffff",
+				"name": "网格",
+				"textureDataURL": "textures/grid.png",
+				"tileX": 2,
+				"tileY": 2,
+				"roughness": 1,
+				"transparent": true
+			}
+		],
+		"metal": [
+			{
+				"id": "m15",
+				"color": "#ff2222",
+				"name": "红色金属",
+				"metalness": 0.8,
+				"roughness": 0.2
+			},
+			{
+				"id": "m16",
+				"color": "#aa44ff",
+				"name": "紫色金属",
+				"metalness": 0.8,
+				"roughness": 0.2
+			},
+			{
+				"id": "m17",
+				"color": "#ff8800",
+				"name": "金色金属",
+				"metalness": 0.8,
+				"roughness": 0.2
+			},
+			{
+				"id": "m18",
+				"color": "#ffd700",
+				"name": "黄金",
+				"metalness": 1,
+				"roughness": 0.15
+			},
+			{
+				"id": "m19",
+				"color": "#c0c0c0",
+				"name": "白银",
+				"metalness": 1,
+				"roughness": 0.1
+			},
+			{
+				"id": "m20",
+				"color": "#b87333",
+				"name": "铜",
+				"metalness": 0.95,
+				"roughness": 0.3
+			},
+			{
+				"id": "m21",
+				"color": "#d4af37",
+				"name": "黄铜",
+				"metalness": 0.9,
+				"roughness": 0.35
+			},
+			{
+				"id": "m22",
+				"color": "#8c92ac",
+				"name": "不锈钢",
+				"metalness": 1,
+				"roughness": 0.2
+			},
+			{
+				"id": "m23",
+				"color": "#a8a8a8",
+				"name": "铁",
+				"metalness": 0.9,
+				"roughness": 0.5
+			},
+			{
+				"id": "m24",
+				"color": "#c8c8d0",
+				"name": "铝",
+				"metalness": 0.95,
+				"roughness": 0.25
+			},
+			{
+				"id": "m25",
+				"color": "#a99f8f",
+				"name": "钬",
+				"metalness": 0.9,
+				"roughness": 0.4
+			},
+			{
+				"id": "m26",
+				"color": "#4d4d4d",
+				"name": "深灰金属",
+				"metalness": 0.85,
+				"roughness": 0.3
+			},
+			{
+				"id": "m27",
+				"color": "#004466",
+				"name": "蓝钢",
+				"metalness": 0.9,
+				"roughness": 0.2
+			},
+			{
+				"id": "m28",
+				"color": "#111111",
+				"name": "黑金属",
+				"metalness": 0.9,
+				"roughness": 0.25
+			},
+			{
+				"id": "m72",
+				"color": "#22cc44",
+				"name": "绿色金属",
+				"metalness": 0.85,
+				"roughness": 0.22
+			},
+			{
+				"id": "m73",
+				"color": "#00c98a",
+				"name": "青绿金属",
+				"metalness": 0.85,
+				"roughness": 0.22
+			},
+			{
+				"id": "m74",
+				"color": "#00bbdd",
+				"name": "青色金属",
+				"metalness": 0.85,
+				"roughness": 0.22
+			},
+			{
+				"id": "m75",
+				"color": "#44aaff",
+				"name": "天蓝金属",
+				"metalness": 0.85,
+				"roughness": 0.22
+			},
+			{
+				"id": "m76",
+				"color": "#3355ee",
+				"name": "靛蓝金属",
+				"metalness": 0.85,
+				"roughness": 0.22
+			},
+			{
+				"id": "m77",
+				"color": "#ff44aa",
+				"name": "粉色金属",
+				"metalness": 0.85,
+				"roughness": 0.22
+			},
+			{
+				"id": "m78",
+				"color": "#cc44ff",
+				"name": "品红金属",
+				"metalness": 0.85,
+				"roughness": 0.22
+			}
+		],
+		"trans": [
+			{
+				"id": "m29",
+				"color": "#ff6644",
+				"name": "半透明红",
+				"opacity": 0.4
+			},
+			{
+				"id": "m30",
+				"color": "#44aaff",
+				"name": "半透明蓝",
+				"opacity": 0.4
+			},
+			{
+				"id": "m31",
+				"color": "#44dd88",
+				"name": "半透明绿",
+				"opacity": 0.4
+			},
+			{
+				"id": "m32",
+				"color": "#ffcc44",
+				"name": "半透明黄",
+				"opacity": 0.4
+			},
+			{
+				"id": "m33",
+				"color": "#aa88ff",
+				"name": "半透明紫",
+				"opacity": 0.4
+			},
+			{
+				"id": "m34",
+				"color": "#88ccff",
+				"name": "半透明青",
+				"opacity": 0.4
+			},
+			{
+				"id": "m35",
+				"color": "#ffffff",
+				"name": "半透明白",
+				"opacity": 0.4
+			},
+			{
+				"id": "m36",
+				"color": "#888888",
+				"name": "半透明灰",
+				"opacity": 0.4
+			},
+			{
+				"id": "m79",
+				"color": "#ff8800",
+				"name": "半透明橙",
+				"opacity": 0.4
+			},
+			{
+				"id": "m80",
+				"color": "#a3d900",
+				"name": "半透明青柠",
+				"opacity": 0.4
+			},
+			{
+				"id": "m81",
+				"color": "#00c98a",
+				"name": "半透明青绿",
+				"opacity": 0.4
+			},
+			{
+				"id": "m82",
+				"color": "#44bbff",
+				"name": "半透明天蓝",
+				"opacity": 0.4
+			},
+			{
+				"id": "m83",
+				"color": "#3355ee",
+				"name": "半透明靛蓝",
+				"opacity": 0.4
+			},
+			{
+				"id": "m84",
+				"color": "#cc44ff",
+				"name": "半透明品红",
+				"opacity": 0.4
+			},
+			{
+				"id": "m85",
+				"color": "#ff44aa",
+				"name": "半透明粉",
+				"opacity": 0.4
+			},
+			{
+				"id": "m86",
+				"color": "#8a5a2b",
+				"name": "半透明棕",
+				"opacity": 0.4
+			}
+		],
+		"glass": [
+			{
+				"id": "m50",
+				"color": "#88ddff",
+				"name": "蓝色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m51",
+				"color": "#ff6644",
+				"name": "红色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m52",
+				"color": "#44dd88",
+				"name": "绿色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m53",
+				"color": "#ffcc44",
+				"name": "黄色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m54",
+				"color": "#aa88ff",
+				"name": "紫色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m55",
+				"color": "#ffffff",
+				"name": "透明玻璃",
+				"ior": 1.5,
+				"opacity": 0.15
+			},
+			{
+				"id": "m56",
+				"color": "#ff88aa",
+				"name": "粉色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m57",
+				"color": "#44aaff",
+				"name": "海洋蓝玻璃",
+				"ior": 1.4,
+				"opacity": 0.25
+			},
+			{
+				"id": "m87",
+				"color": "#ff8800",
+				"name": "橙色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m88",
+				"color": "#a3d900",
+				"name": "青柠玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m89",
+				"color": "#00c98a",
+				"name": "青绿玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m90",
+				"color": "#00bbdd",
+				"name": "青色玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m91",
+				"color": "#3355ee",
+				"name": "靛蓝玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m92",
+				"color": "#cc44ff",
+				"name": "品红玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			},
+			{
+				"id": "m93",
+				"color": "#8a5a2b",
+				"name": "棕玻璃",
+				"ior": 1.5,
+				"opacity": 0.2
+			}
+		],
+		"wireframe": [
+			{
+				"id": "m58",
+				"color": "#00ffff",
+				"name": "青色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m59",
+				"color": "#ff4444",
+				"name": "红色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m60",
+				"color": "#ffcc00",
+				"name": "黄色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m61",
+				"color": "#44ff44",
+				"name": "绿色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m62",
+				"color": "#4488ff",
+				"name": "蓝色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m63",
+				"color": "#ff8800",
+				"name": "橙色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m64",
+				"color": "#aa44ff",
+				"name": "紫色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m65",
+				"color": "#ff66aa",
+				"name": "粉色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m66",
+				"color": "#ffffff",
+				"name": "白色线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m67",
+				"color": "#444444",
+				"name": "深灰线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m94",
+				"color": "#a3d900",
+				"name": "青柠线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m95",
+				"color": "#00c98a",
+				"name": "青绿线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m96",
+				"color": "#44aaff",
+				"name": "天蓝线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m97",
+				"color": "#3355ee",
+				"name": "靛蓝线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m98",
+				"color": "#cc44ff",
+				"name": "品红线框",
+				"edgeThreshold": 45
+			},
+			{
+				"id": "m99",
+				"color": "#8a5a2b",
+				"name": "棕线框",
+				"edgeThreshold": 45
+			}
+		],
+		"other": [
+			{
+				"id": "m37",
+				"color": "#00ffff",
+				"name": "青色线框",
+				"wireframe": true
+			},
+			{
+				"id": "m38",
+				"color": "#ff4444",
+				"name": "红色线框",
+				"wireframe": true
+			},
+			{
+				"id": "m39",
+				"color": "#44ff44",
+				"name": "绿色线框",
+				"wireframe": true
+			},
+			{
+				"id": "m100",
+				"color": "#ff8800",
+				"name": "橙色线框",
+				"wireframe": true
+			},
+			{
+				"id": "m101",
+				"color": "#ffcc00",
+				"name": "黄色线框",
+				"wireframe": true
+			},
+			{
+				"id": "m102",
+				"color": "#a3d900",
+				"name": "青柠线框",
+				"wireframe": true
+			},
+			{
+				"id": "m103",
+				"color": "#00c98a",
+				"name": "青绿线框",
+				"wireframe": true
+			},
+			{
+				"id": "m104",
+				"color": "#44aaff",
+				"name": "天蓝线框",
+				"wireframe": true
+			},
+			{
+				"id": "m105",
+				"color": "#4488ff",
+				"name": "蓝色线框",
+				"wireframe": true
+			},
+			{
+				"id": "m106",
+				"color": "#3355ee",
+				"name": "靛蓝线框",
+				"wireframe": true
+			},
+			{
+				"id": "m107",
+				"color": "#aa44ff",
+				"name": "紫色线框",
+				"wireframe": true
+			},
+			{
+				"id": "m108",
+				"color": "#cc44ff",
+				"name": "品红线框",
+				"wireframe": true
+			},
+			{
+				"id": "m109",
+				"color": "#ff66aa",
+				"name": "粉线框",
+				"wireframe": true
+			},
+			{
+				"id": "m110",
+				"color": "#8a5a2b",
+				"name": "棕线框",
+				"wireframe": true
+			}
+		]
+	}
+}

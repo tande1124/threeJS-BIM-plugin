@@ -51,14 +51,14 @@ export class DomLabelRenderer {
         this.#scene.remove(label)
         const idx = this.#labels.indexOf(label)
         if (idx !== -1) this.#labels.splice(idx, 1)
-        this.#disposeLabel(label)
+        this.disposeLabel(label)
     }
 
     /** 移除全部标注 */
     clear() {
         for (const label of this.#labels) {
             this.#scene.remove(label)
-            this.#disposeLabel(label)
+            this.disposeLabel(label)
         }
         this.#labels.length = 0
     }
@@ -68,7 +68,7 @@ export class DomLabelRenderer {
      * @private
      * @param {CSS2DObject} label
      */
-    #disposeLabel(label) {
+    disposeLabel(label) {
         // unmount 关联的 Vue 组件，防止内存泄漏
         if (label.element?.__vueApp__) {
             label.element.__vueApp__.unmount()

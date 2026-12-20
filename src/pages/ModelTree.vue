@@ -20,6 +20,7 @@
         :node="child"
         :bimViewer="bimViewer"
         :depth="depth + 1"
+        @part-click="$emit('part-click', $event)"
       />
     </div>
   </div>
@@ -30,6 +31,7 @@ import { defineComponent } from 'vue'
 
 export default defineComponent({
   name: 'ModelTree',
+  emits: ['part-click'],
   props: {
     /** 树节点数据（来自 buildTreeNode） */
     node: {
@@ -64,6 +66,8 @@ export default defineComponent({
     highlightObject() {
       if (!this.bimViewer || !this.node.name || this.node.name === '(未命名)') return
       this.bimViewer.highlightPart(this.node.name)
+      // 向上抛出选中部件，供材质面板按名称编辑材质
+      this.$emit('part-click', { name: this.node.name, node: this.node })
     },
     onVisibilityChange(val) {
       this.visible = val

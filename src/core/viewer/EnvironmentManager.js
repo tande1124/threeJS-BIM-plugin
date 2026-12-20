@@ -2,19 +2,58 @@ import * as THREE from 'three'
 import { EXRLoader } from 'three/addons/loaders/EXRLoader.js'
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js'
+import { CopyShader } from 'three/addons/shaders/CopyShader.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutlinePass } from 'three/addons/postprocessing/OutlinePass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import LightDragHelper from './LightDragHelper.js'
+import { getRenderPreset } from '../../utils/render-level.js'
+
+/**
+ * 把外部纹理作为后处理管线输入的 Pass。
+ *
+ * 不能直接用 ShaderPass：它在 render() 中会把 tDiffuse 强制覆盖为 composer 的
+ * readBuffer.texture，无法注入双透的离屏合成纹理，导致取到未初始化的缓冲
+ * （表现为开启泛光后画面全白/花屏）。
+ */
+class TextureInputPass extends Pass {
+    constructor(texture = null) {
+        super()
+        this.texture = texture
+        this.uniforms = THREE.UniformsUtils.clone(CopyShader.uniforms)
+        this.uniforms.tDiffuse.value = texture
+        this.material = new THREE.ShaderMaterial({
+            uniforms: this.uniforms,
+            vertexShader: CopyShader.vertexShader,
+            fragmentShader: CopyShader.fragmentShader,
+            depthTest: false,
+            depthWrite: false,
+        })
+        this._fsQuad = new FullScreenQuad(this.material)
+        this.needsSwap = true
+    }
+
+    render(renderer, writeBuffer) {
+        this.uniforms.tDiffuse.value = this.texture
+        renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer)
+        this._fsQuad.render(renderer)
+    }
+
+    dispose() {
+        this.material.dispose()
+        this._fsQuad.dispose()
+    }
+}
 
 // ========== 环境配置 ==========
 
 /** 背景默认底色（无 HDR 且 bgInt=0 时使用） */
 const BG_COLOR = 0x1a1a2e
 
-
-/** 默认 HDR 路径 */
-const DEFAULT_HDR_PATH = './cdn/assets/studio.exr'
+/** 默认 HDR 路径：high 档用 4K 原图，其余档位用 2K 压缩版 */
+const HDR_PATH_HIGH = './cdn/assets/studio.exr'
+const HDR_PATH_DEFAULT = './cdn/assets/studio-2k.exr'
 
 /** 默认环境配置（无外部文件时使用） */
 const DEFAULT_CONFIG = Object.freeze({
@@ -35,7 +74,7 @@ const DEFAULT_CONFIG = Object.freeze({
         },
     },
     envLight: { intensity: 0.3, bgIntensity: 1.5, exposure: 1 },
-    bloom: { enabled: false, strength: 0.001, radius: 0, threshold: 0 },
+    bloom: { enabled: false, strength: 0.1, radius: 0, threshold: 0 },
 })
 
 // ========== 环境管理器 ==========
@@ -89,8 +128,12 @@ export class EnvironmentManager {
     outlineCamera = null
     /** RenderPass 实例 */
     _renderPass = null
+    /** 双透合成输入 Pass（双透 + 泛光时启用，替代 RenderPass） */
+    _dualPassInput = null
     /** 描边叠加用临时渲染目标（独立渲染 OutlinePass，再叠加到屏幕） */
     _outlineRT = null
+    /** 描边写入用临时渲染目标（与 _outlineRT 分离，避免同一 RT 同时读写） */
+    _outlineRTWrite = null
 
     /** 上一次使用的 yaw/pitch（用于检测面板是否改了角度） */
     _lastYaw = null
@@ -124,7 +167,9 @@ export class EnvironmentManager {
 
         // 始终加载 HDR 环境贴图（IBL 照明需要，与 envMapEnabled 背景开关无关）
         // 异步加载，不阻塞主流程；加载完成后自动应用环境光效果
-        const hdrPath = cfg.envLight?.hdrPath ?? DEFAULT_HDR_PATH
+        // 未显式配置 hdrPath 时按档位选择：high 用 4K 原图，medium/low 用 2K 压缩版
+        const hdrPath = cfg.envLight?.hdrPath
+            ?? (getRenderPreset().level === 'high' ? HDR_PATH_HIGH : HDR_PATH_DEFAULT)
         this.loadHdrEnvironment(hdrPath).then(() => {
             this.applyAllParams()
         })
@@ -197,7 +242,11 @@ export class EnvironmentManager {
         if (this._renderPass) {
             this._renderPass.scene = this.scene
             this._renderPass.camera = this.camera
+            // 单层模式：由 RenderPass 提供管线输入
+            this._renderPass.enabled = true
         }
+        // 关闭双透输入，避免和 RenderPass 同时输出
+        if (this._dualPassInput) this._dualPassInput.enabled = false
         // 临时让主相机也渲染 Layer 1（GLB），避免 dualPass 模式下 GLB 不可见
         const savedMask = this.camera.layers.mask
         this.camera.layers.enable(1)
@@ -209,7 +258,21 @@ export class EnvironmentManager {
     }
 
     /**
-     * 初始化后处理管道（RenderPass → OutputPass → UnrealBloomPass）。
+     * 双透 + 泛光：把双透三步合成的离屏结果送入 composer。
+     * 用双透输入 Pass 替代 RenderPass，后续仍是 Bloom → OutputPass。
+     *
+     * @param {THREE.Texture} texture - 双透合成后的离屏纹理
+     */
+    renderDualPassComposer(texture) {
+        if (!this.composer || !this._dualPassInput) return
+        if (this._renderPass) this._renderPass.enabled = false
+        this._dualPassInput.enabled = true
+        this._dualPassInput.texture = texture
+        this.composer.render()
+    }
+
+    /**
+     * 初始化后处理管道：RenderPass / 双透输入 → UnrealBloomPass → OutputPass。
      * 必须在 camera 就绪后调用，只调用一次。
      * bloomPass 始终在管道中，通过 .enabled 切换开关；
      * 选中描边 OutlinePass 不在管道中，由 renderOutlineOverlay() 独立叠加。
@@ -224,9 +287,15 @@ export class EnvironmentManager {
         this.composer.setPixelRatio(pixelRatio)
         this.composer.setSize(size.x, size.y)
 
-        // RenderPass：渲染场景到 composer 帧缓冲
+        // RenderPass：渲染场景到 composer 帧缓冲（单层模式）
         this._renderPass = new RenderPass(this.scene, this.camera)
         this.composer.addPass(this._renderPass)
+
+        // 双透合成输入 Pass：把双透离屏合成结果送入后处理链。
+        // 默认关闭；双透 + 泛光时替代 RenderPass 作为管线输入。
+        this._dualPassInput = new TextureInputPass(null)
+        this._dualPassInput.enabled = false
+        this.composer.addPass(this._dualPassInput)
 
         // OutlinePass：选中部件描边。
         // 不加入 composer 管线：选中描边通过 renderOutlineOverlay() 独立渲染并叠加，
@@ -246,19 +315,19 @@ export class EnvironmentManager {
         this.outlinePass.selectedObjects = []
         this.outlinePass.renderToScreen = false
 
-        // OutputPass：色调映射 + 色彩空间转换
-        const outputPass = new OutputPass()
-        this.composer.addPass(outputPass)
-
-        // UnrealBloomPass：泛光后处理（始终在管道中，通过 enabled 切换）
+        // UnrealBloomPass：泛光后处理（始终在管道中，通过 enabled 切换）。
+        // 放在 OutputPass 之前：Bloom 基于线性 HDR 数据计算，避免二次色调映射。
         this.bloomPass = new UnrealBloomPass(
             new THREE.Vector2(size.x, size.y),
-            0.001, // 默认 strength
+            0.1,   // 默认 strength
             0,     // 默认 radius
             0,     // 默认 threshold
         )
         this.bloomPass.enabled = false // 默认关闭
         this.composer.addPass(this.bloomPass)
+
+        // OutputPass：色调映射 + 色彩空间转换，必须放在管线最后
+        this.composer.addPass(new OutputPass())
 
         // 应用可能早于 initPostProcessing 到达的 Bloom 配置（避免调用顺序错误导致配置丢失）
         if (this._pendingBloomCfg) {
@@ -322,31 +391,67 @@ export class EnvironmentManager {
      * 原理：
      * 1. OutlinePass.render() 输出到内部 RT（描边像素有 alpha=1，背景 alpha=0）
      * 2. 用 alpha 混合将 RT 叠加到屏幕（alpha=0 区域完全透明，描边像素正常显示）
+     *
+     * @param {Object} [options]
+     * @param {THREE.Blending} [options.blending] - 叠加混合方式，默认 NormalBlending。
+     *   需要“只保留某一种描边颜色”时用 AdditiveBlending：
+     *   被置为黑色的描边在加法混合下贡献为 0，不会形成半透明黑边。
      */
-    renderOutlineOverlay() {
+    renderOutlineOverlay({ blending = THREE.NormalBlending } = {}) {
         if (!this.composer || !this.outlinePass) return
         if (!this.outlinePass.selectedObjects?.length) return
 
         const renderer = this.renderer
         const size = renderer.getSize(new THREE.Vector2())
         const pr = renderer.getPixelRatio()
+        const rtW = Math.max(1, Math.floor(size.x * pr))
+        const rtH = Math.max(1, Math.floor(size.y * pr))
 
-        // 确保临时渲染目标存在且尺寸匹配
+        // 确保临时渲染目标存在且尺寸匹配。
+        // read/write 分离，避免同一个 RT 同时作为输入/输出形成 feedback loop。
         if (!this._outlineRT) {
-            this._outlineRT = new THREE.WebGLRenderTarget(size.x * pr, size.y * pr, {
+            this._outlineRT = new THREE.WebGLRenderTarget(rtW, rtH, {
                 minFilter: THREE.LinearFilter,
                 magFilter: THREE.LinearFilter,
                 format: THREE.RGBAFormat,
             })
-        } else {
-            this._outlineRT.setSize(size.x * pr, size.y * pr)
+        } else if (this._outlineRT.width !== rtW || this._outlineRT.height !== rtH) {
+            this._outlineRT.setSize(rtW, rtH)
+        }
+        if (!this._outlineRTWrite) {
+            this._outlineRTWrite = new THREE.WebGLRenderTarget(rtW, rtH, {
+                minFilter: THREE.LinearFilter,
+                magFilter: THREE.LinearFilter,
+                format: THREE.RGBAFormat,
+            })
+        } else if (this._outlineRTWrite.width !== rtW || this._outlineRTWrite.height !== rtH) {
+            this._outlineRTWrite.setSize(rtW, rtH)
         }
 
         const savedBg = this.scene.background
+        const savedOverride = this.scene.overrideMaterial
         const savedRT = renderer.getRenderTarget()
         const savedAutoClear = renderer.autoClear
         const savedCC = renderer.getClearColor(new THREE.Color())
         const savedCA = renderer.getClearAlpha()
+        const overlayMat = this._overlayQuad?.material
+        const savedBlending = overlayMat?.blending
+
+        // 快照会被 OutlinePass 改写的可见性，异常时必须兜底恢复：
+        // 1) 所有 mesh（_changeVisibilityOfNonSelectedObjects 会逐个改写）
+        // 2) 选中对象的祖先链（_changeVisibilityOfSelectedObjects 会改写祖先）
+        const visibility = this._outlineVisibility || (this._outlineVisibility = new Map())
+        visibility.clear()
+        this.scene.traverse((obj) => {
+            if (obj.isMesh) visibility.set(obj, obj.visible)
+        })
+        for (const mesh of this.outlinePass.selectedObjects) {
+            let node = mesh
+            while (node) {
+                if (!visibility.has(node)) visibility.set(node, node.visible)
+                node = node.parent
+            }
+        }
 
         // 保存并禁用场景背景（避免 renderBackground 干扰 OutlinePass 内部渲染）
         this.scene.background = null
@@ -360,7 +465,7 @@ export class EnvironmentManager {
             // 手动渲染 OutlinePass 到 _outlineRT（不通过 EffectComposer）。
             // 关键：three 的 OutlinePass.render() 实际把最终结果写入 readBuffer（而非 writeBuffer），
             // 且其合成着色器使用 AdditiveBlending、非边缘像素 alpha 为 0。
-            // 因此这里把 readBuffer/output 都指向 _outlineRT，即可得到「描边像素 + 透明背景」纹理。
+            // 因此 readBuffer 指向 _outlineRT，writeBuffer 使用独立的 _outlineRTWrite。
             renderer.setRenderTarget(this._outlineRT)
             renderer.setClearColor(0x000000, 0)
             renderer.autoClear = true
@@ -368,20 +473,31 @@ export class EnvironmentManager {
 
             this.outlinePass.render(
                 renderer,
-                this._outlineRT,   // writeBuffer（OutlinePass 内部实际忽略，写 readBuffer）
-                this._outlineRT,   // readBuffer（OutlinePass 实际的写入目标）
+                this._outlineRTWrite,  // writeBuffer
+                this._outlineRT,       // readBuffer（OutlinePass 实际的写入目标）
             )
 
-            // 用 alpha 混合将描边叠加到屏幕
+            // 用指定的混合方式将描边叠加到屏幕
             // outlineRT 的 alpha=0 区域完全透明，描边像素正常显示
             if (this._overlayQuad) {
                 this._overlayQuad.material.map = this._outlineRT.texture
+                this._overlayQuad.material.blending = blending
                 renderer.setRenderTarget(null)
                 renderer.autoClear = false
                 renderer.render(this._overlayScene, this._overlayCam)
             }
         } finally {
+            // OutlinePass 直接操作主场景（overrideMaterial / visible / background），
+            // 其官方实现没有 try/finally；这里强制兜底，避免任何内部异常导致
+            // 模型在后续帧被掩码材质丢弃或可见性残留，出现"能选中但整体不见"。
+            this.scene.overrideMaterial = savedOverride
             this.scene.background = savedBg
+            for (const [obj, visible] of visibility) {
+                if (obj.visible !== visible) obj.visible = visible
+            }
+            visibility.clear()
+            if (overlayMat) overlayMat.blending = savedBlending
+
             renderer.setRenderTarget(savedRT)
             renderer.setClearColor(savedCC, savedCA)
             renderer.autoClear = savedAutoClear
@@ -405,6 +521,10 @@ export class EnvironmentManager {
         if (this._outlineRT) {
             const pr = this.renderer.getPixelRatio()
             this._outlineRT.setSize(width * pr, height * pr)
+        }
+        if (this._outlineRTWrite) {
+            const pr = this.renderer.getPixelRatio()
+            this._outlineRTWrite.setSize(width * pr, height * pr)
         }
     }
 
@@ -540,10 +660,12 @@ export class EnvironmentManager {
             this.scene.add(this.dirLight.target)
 
             // 阴影初始化（只设一次，对齐参考项目 main.js L168/L249-258）
-            this.renderer.shadowMap.enabled = true
+            // 开关与分辨率由渲染档位控制（low 档关闭阴影）
+            const preset = getRenderPreset()
+            this.renderer.shadowMap.enabled = preset.shadows
             this.renderer.shadowMap.type = THREE.PCFShadowMap
-            this.dirLight.castShadow = true
-            this.dirLight.shadow.mapSize.set(4096, 4096)
+            this.dirLight.castShadow = preset.shadows
+            this.dirLight.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize)
             this.dirLight.shadow.camera.autoUpdate = false
 
             this.hemiLight = new THREE.HemisphereLight('#dbeafe', '#020617', 0.6)
@@ -725,8 +847,9 @@ export class EnvironmentManager {
         }
         this._pendingBloomCfg = null
         const cfg = bloomCfg ?? {}
-        this.bloomPass.enabled = !!cfg.enabled
-        this.bloomPass.strength = cfg.strength ?? 0.001
+        // low 档强制关闭泛光，high/medium 仍由环境配置决定
+        this.bloomPass.enabled = getRenderPreset().bloom && !!cfg.enabled
+        this.bloomPass.strength = cfg.strength ?? 0.1
         this.bloomPass.radius = cfg.radius ?? 0
         this.bloomPass.threshold = cfg.threshold ?? 0
     }
@@ -738,6 +861,8 @@ export class EnvironmentManager {
         this.composer.renderTarget2?.dispose()
         this._outlineRT?.dispose()
         this._outlineRT = null
+        this._outlineRTWrite?.dispose()
+        this._outlineRTWrite = null
         if (this._overlayQuad) {
             this._overlayQuad.geometry.dispose()
             this._overlayQuad.material.dispose()
@@ -752,6 +877,10 @@ export class EnvironmentManager {
         }
         if (this.outlinePass) {
             this.outlinePass.dispose()
+        }
+        if (this._dualPassInput) {
+            this._dualPassInput.dispose?.()
+            this._dualPassInput = null
         }
         this.composer = null
         this.bloomPass = null

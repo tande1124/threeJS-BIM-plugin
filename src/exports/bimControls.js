@@ -1,30 +1,161 @@
 /**
- * BIM 查看器外部操作类
+ * BIM 查看器宿主调用接口（bimControls）
  *
- * 外部项目通过该对象在 InsBimPlusViewer 组件外部直接调用查看器相关方法
- * （模型操作、材质、标注、标签、环境控制等）。
+ * 供宿主项目在 InsBimPlusViewer 组件外部调用，覆盖模型加载、材质、
+ * 环境、相机、部件、图层与生命周期等能力。
+ *
+ * 约定：
+ * - 所有方法最后一个参数为 viewerId（可选，省略时操作第一个已注册实例）；
+ * - 内部缓存与状态统一按 resolveViewerId 规范化后的 ID 隔离；
+ * - 标注 @returns {Promise<...>} 的方法需要 await。
  *
  * 使用方式：
  *   import { bimControls } from '@ins/vam2-plugin-bim'
- *   bimControls.highlightPart('some-part-name')            // 单实例，省略 viewerId
- *   bimControls.highlightPart('some-part-name', viewerId)  // 多实例，指定 viewerId
- *
- * 所有方法最后一个参数为 viewerId（可选，省略时操作第一个注册的实例）。
+ *   bimControls.highlightPart('some-part-name')
+ *   await bimControls.loadGltfModels(sources)
  */
 import * as THREE from 'three'
 import { getViewer, resolveViewerId } from './internal/viewerRegistry'
-import { MaterialConfigurator } from '../core/loaders/MaterialConfigurator'
+import { MaterialConfigurator, clearWireframeFromMesh, isHexColor, isOpacityLockedMaterial, filterConfigByModel } from '../core/loaders/MaterialConfigurator'
 
 /** 材质配置器缓存实例，按 viewerId 隔离 */
 const _matCfgCache = new Map()
 /** 当前材质配置，按 viewerId 隔离 */
 const _materialConfigCache = new Map()
+/** 共享材质库数据（所有 viewer 共用同一套配置） */
+let _libraryData = null
+/** 共享材质库加载 Promise（全局只请求一次，避免多场景重复拉取） */
+let _libraryPromise = null
 /** 双面渲染状态，按 viewerId 隔离（undefined = 未开启） */
 const _doubleSidedState = new Map()
+/** GLB 模型全局透明度，按 viewerId 隔离（undefined = 未设置） */
+const _modelOpacityState = new Map()
+/** 材质透明度原始状态缓存，避免覆盖材质自身的 transparent/opacity */
+const _materialOpacityOrigin = new WeakMap()
 
 /**
- * 服务基址（独立项目下默认空字符串，相对 URL 会由 getServiceBaseUrl() 基于当前页面地址解析）。
+ * 材质是否自带透明度（玻璃、半透明、带 alpha 的自定义色值）。
+ * 自带透明度优先于全局透明度，避免整体调透明时把单独设置过的构件冲掉。
  */
+function _hasOwnTransparency(mat) {
+	// 贴图材质、8 位色值显式透明度材质固定自身外观，始终以自身值为准
+	if (isOpacityLockedMaterial(mat)) return true
+	// 已被全局透明度改写过时以首次快照为基准，避免把全局值误判成材质自身透明度
+	const base = _materialOpacityOrigin.get(mat) || mat
+	return base.transparent === true && base.opacity < 1
+}
+
+/** 将透明度应用到一个材质；opacity >= 1 时恢复原始状态 */
+function _setMaterialOpacity(mat, opacity) {
+	if (!mat) return
+
+	if (opacity >= 1) {
+		const origin = _materialOpacityOrigin.get(mat)
+		if (!origin) return
+		mat.transparent = origin.transparent
+		mat.opacity = origin.opacity
+		mat.needsUpdate = true
+		_materialOpacityOrigin.delete(mat)
+		return
+	}
+
+	// 自带透明度的材质保持自身值：整体设为 0 时，单独设为 50% 的构件仍保持 50%
+	if (_hasOwnTransparency(mat)) return
+
+	if (!_materialOpacityOrigin.has(mat)) {
+		_materialOpacityOrigin.set(mat, { transparent: mat.transparent, opacity: mat.opacity })
+	}
+	mat.transparent = true
+	mat.opacity = opacity
+	mat.needsUpdate = true
+}
+
+/** 将透明度应用到一个对象下所有网格/线/点材质的（共享材质只处理一次） */
+function _setObjectOpacity(object, opacity) {
+	if (!object) return
+	const materials = new Set()
+	object.traverse((obj) => {
+		if (!obj.isMesh && !obj.isLine && !obj.isLineSegments && !obj.isPoints) return
+		if (Array.isArray(obj.material)) {
+			for (const mat of obj.material) {
+				if (mat?.isMaterial) materials.add(mat)
+			}
+		} else if (obj.material?.isMaterial) {
+			materials.add(obj.material)
+		}
+	})
+	for (const mat of materials) _setMaterialOpacity(mat, opacity)
+}
+
+/** 材质变更后沿用当前全局透明度 */
+function _applyGlobalOpacityToPart(part, viewerId) {
+	const opacity = _getModelOpacity(viewerId)
+	if (opacity === undefined || opacity >= 1) return
+	_setObjectOpacity(part, opacity)
+}
+
+/** 统一 cache 键：把 viewerId 规范化为实际注册 ID */
+function _viewerKey(viewerId) {
+	return resolveViewerId(viewerId)
+}
+
+/** 获取指定 viewer 的 GLB 模型根节点 */
+function _getGltfRoot(viewerId) {
+	return getViewer(viewerId)?.getGltfModelLoader()?.root ?? null
+}
+
+/** 场景材质配置是否需要材质库（仅库 ID 需要，自定义色值不需要） */
+function _configNeedsLibrary(config) {
+	return Array.isArray(config) && config.some((item) => {
+		const key = item?.matKey ?? item?.color
+		return !!key && !isHexColor(key)
+	})
+}
+
+/** 当前记录的全局模型透明度 */
+function _getModelOpacity(viewerId) {
+	return _modelOpacityState.get(_viewerKey(viewerId))
+}
+
+/** 材质资源根路径（相对页面地址） */
+const MATERIAL_LIBRARY_BASE = './cdn/assets'
+/** 共享材质库配置文件地址 */
+const MATERIAL_LIBRARY_URL = `${MATERIAL_LIBRARY_BASE}/material-library.json`
+
+/** 把共享材质库应用到所有已创建的 viewer */
+function _applyLibraryToAllViewers(lib) {
+	for (const key of [..._matCfgCache.keys()]) {
+		if (getViewer(key)) _setMaterialLibrary(lib, key)
+	}
+}
+
+/**
+ * 加载共享材质库：全局只请求一次，所有场景复用同一份配置。
+ * 失败时允许后续调用重试，不阻塞 viewer 初始化。
+ * @returns {Promise<Object|null>}
+ */
+function _loadSharedMaterialLibrary() {
+	if (_libraryData) return Promise.resolve(_libraryData)
+	if (_libraryPromise) return _libraryPromise
+
+	_libraryPromise = (async () => {
+		try {
+			const res = await fetch(MATERIAL_LIBRARY_URL)
+			if (!res.ok) throw new Error(`HTTP ${res.status}`)
+			_libraryData = await res.json()
+			_applyLibraryToAllViewers(_libraryData)
+			return _libraryData
+		} catch (error) {
+			console.warn('[bimControls] 材质库加载失败，材质映射将不生效', MATERIAL_LIBRARY_URL, error)
+			_libraryPromise = null // 允许重试
+			return null
+		}
+	})()
+	return _libraryPromise
+}
+
+
+/** 服务基址（独立 Vite+Vue 项目下无 @core/setting，默认空字符串） */
 const ServerService = ''
 
 /**
@@ -35,18 +166,79 @@ export function getServiceBaseUrl() {
 	return new URL('.', cleanHref).href.replace(/\/$/, '')
 }
 
-/** 获取指定 viewer 的材质配置器（懒创建） */
+/** 获取指定 viewer 的材质配置器（懒创建，共享材质库就绪时直接注入） */
 function _getMatCfg(viewerId) {
-	const c = getViewer(viewerId)
+	const key = _viewerKey(viewerId)
+	const c = getViewer(key)
 	if (!c) return null
-	if (!_matCfgCache.has(viewerId)) {
-		_matCfgCache.set(viewerId, new MaterialConfigurator(c.renderer))
+	if (!_matCfgCache.has(key)) {
+		// 共享材质库已就绪时直接注入，避免每个 viewer 重复请求
+		_matCfgCache.set(key, new MaterialConfigurator(c.renderer, {
+			library: _libraryData,
+			libraryBaseUrl: MATERIAL_LIBRARY_BASE,
+		}))
+		if (!_libraryData) _loadSharedMaterialLibrary()
 	}
-	return _matCfgCache.get(viewerId)
+	return _matCfgCache.get(key)
+}
+
+/** 按网格记录的 matKey 重新绑定材质（材质库整体替换后使用） */
+function _rebindModelMaterials(model, matCfg) {
+	model.traverse((obj) => {
+		const mesh = obj
+		if (!mesh.isMesh) return
+		const matKey = mesh.userData._matKey
+		if (!matKey) return
+		const mat = matCfg.getMaterialByKey(matKey)
+		if (!mat) return
+		if (mat.isWireframe) {
+			matCfg.applyWireframeToMesh(mesh, mat)
+			return
+		}
+		if (mat instanceof THREE.Material) mesh.material = mat
+	})
 }
 
 /**
- * BIM 查看器外部操作接口
+ * 内部：整体替换共享材质库，并重新绑定所有已加载模型的材质。
+ * 旧材质会在重绑完成后才释放，避免模型引用被提前 dispose 的材质。
+ * @param {Object} lib - 材质库配置（支持 { categories: {...} } 或扁平分类结构）
+ * @param {string} [viewerId]
+ * @returns {boolean}
+ */
+function _setMaterialLibrary(lib, viewerId) {
+	const matCfg = _getMatCfg(viewerId)
+	if (!matCfg || !lib) return false
+	const key = _viewerKey(viewerId)
+
+	const snapshot = matCfg.setLibrary(lib)
+	const root = _getGltfRoot(viewerId)
+	if (root) {
+		const config = _materialConfigCache.get(key)
+		const opacity = _getModelOpacity(key)
+		for (const model of root.children) {
+			// 先按 matKey 重绑，再应用场景配置覆盖，最后沿用全局透明度
+			_rebindModelMaterials(model, matCfg)
+			if (config) matCfg.applyConfig(config, model, model.userData?.sourceId)
+			if (opacity !== undefined) _setObjectOpacity(model, opacity)
+		}
+	}
+
+	// 收集仍被网格引用的旧材质（含线框底层材质），避免释放后模型材质失效
+	const inUse = new Set()
+	root?.traverse((obj) => {
+		if (!obj.isMesh && !obj.isLineSegments) return
+		if (obj.material) inUse.add(obj.material)
+		const originalMat = obj.userData?._wireframeOriginalMaterial
+		if (originalMat) inUse.add(originalMat)
+	})
+	matCfg.disposeCacheSnapshot(snapshot, inUse)
+	return true
+}
+
+
+/**
+ * ========================================= BIM 查看器外部操作接口===========================================================
  */
 const bimControls = {
 	// TODO ========== 数据加载 ==========
@@ -56,7 +248,7 @@ const bimControls = {
 	 * @param {Array<{id: string, url: string, name?: string, visible?: boolean}>} sources
 	 * @param {string} [viewerId]
 	 */
-	async loadTilesets(sources, viewerId, callbacks) {
+	async loadTilesets(sources, viewerId) {
 		const c = getViewer(viewerId)
 		if (!c || !sources?.length) return
 		const mapped = sources.map((s) => {
@@ -80,18 +272,21 @@ const bimControls = {
 	},
 
 	/**
-	 * 依次加载 GLTF 模型。
+	 * 依次加载 GLTF/GLB 模型。
 	 * @param {Array<{id: string, url: string, name?: string, visible?: boolean}>} sources
 	 * @param {Object} [geoOrigin] - 地理配准原点
-	 * @param {Object} [callbacks] - 可选回调
 	 * @param {string} [viewerId]
+	 * @param {{ onModelLoaded?: Function, onError?: Function }} [callbacks]
 	 */
 	async loadGltfModels(sources, geoOrigin, viewerId, callbacks) {
 		const c = getViewer(viewerId)
 		if (!c || !sources?.length) return
+		const key = _viewerKey(viewerId)
 		const loader = c.getGltfModelLoader()
-		const matCfg = _matCfgCache.get(viewerId)
-		const matConfig = _materialConfigCache.get(viewerId)
+		const matCfg = _getMatCfg(viewerId)
+		const matConfig = _materialConfigCache.get(key)
+		// 仅当配置引用材质库 ID 时才等待共享材质库；纯色值配置无需加载
+		if (_configNeedsLibrary(matConfig)) await _loadSharedMaterialLibrary()
 		// 未显式传入时复用当前场景的配准参数（window._geoInfoConfig），
 		// 叠加加载（如页面里的 loadBIMOverlay）不传 geoOrigin 也能对齐
 		const effectiveGeo = geoOrigin || window._geoInfoConfig
@@ -103,6 +298,10 @@ const bimControls = {
 				if (matConfig && matCfg) {
 					matCfg.applyConfig(matConfig, model, source.id)
 				}
+
+				// 已设置过全局透明度时，新加载的模型立即同步
+				const modelOpacity = _getModelOpacity(key)
+				if (modelOpacity !== undefined) _setObjectOpacity(model, modelOpacity)
 
 				if (source.visible === false) {
 					model.visible = false
@@ -122,6 +321,8 @@ const bimControls = {
 		}
 	},
 
+
+
 	// TODO ========== 配置管理（整体替换） ==========
 
 	/**
@@ -140,15 +341,20 @@ const bimControls = {
 	 * @param {string} [viewerId]
 	 */
 	async applyMaterialConfig(config, viewerId) {
-		const c = getViewer(viewerId)
-		if (!c) return
 		const matCfg = _getMatCfg(viewerId)
 		if (!matCfg) return
-		_materialConfigCache.set(viewerId, config)
-		const root = c.getGltfModelLoader()?.root
+		const key = _viewerKey(viewerId)
+		_materialConfigCache.set(key, config)
+		// 自定义色值（#rrggbb）不依赖材质库，仅在有库 ID 时才加载共享材质库
+		if (_configNeedsLibrary(config)) await _loadSharedMaterialLibrary()
+
+		const root = _getGltfRoot(viewerId)
+		const opacity = _getModelOpacity(key)
 		if (root) {
 			for (const model of root.children) {
 				matCfg.applyConfig(config, model, model.userData?.sourceId)
+				// 重新分配材质后沿用当前全局透明度
+				if (opacity !== undefined) _setObjectOpacity(model, opacity)
 			}
 		}
 	},
@@ -240,6 +446,17 @@ const bimControls = {
 	},
 
 	/**
+	 * 设置 GLB 模型的爆炸视图（拆解）距离。
+	 * @param {string} id - 模型来源 ID
+	 * @param {number} factor - 拆解系数（0~1），0 为合拢状态
+	 * @param {string} [viewerId]
+	 * @returns {boolean}
+	 */
+	decomposeModel(id, factor, viewerId) {
+		return getViewer(viewerId)?.getGltfModelLoader()?.setDecomposeById(id, factor) ?? false
+	},
+
+	/**
 	 * 按名称查找部件，返回结构化信息。
 	 * @param {string} name
 	 * @param {string} [viewerId]
@@ -252,7 +469,7 @@ const bimControls = {
 	/**
 	 * 按 name 修改部件材质。
 	 * @param {string} name
-	 * @param {string|THREE.Material} matKey
+	 * @param {string|THREE.Material} matKey - 材质库 ID（如 "m5"）、自定义色值（如 "#ff0000"）或材质实例
 	 * @param {string} [viewerId]
 	 * @returns {boolean}
 	 */
@@ -263,65 +480,80 @@ const bimControls = {
 			return false
 		}
 		const part = info.object
+		// 统一收口：材质变更后沿用全局透明度
+		const finish = () => {
+			_applyGlobalOpacityToPart(part, viewerId)
+			return true
+		}
 
 		if (!matKey) {
 			part.traverse((c) => {
 				if (!c.isMesh) return
-				const oldEdge = c.children.find(ch => ch.name === '_wireframeEdge')
-				if (oldEdge) {
-					oldEdge.geometry.dispose()
-					c.remove(oldEdge)
-				}
+				// 清除线框覆盖层并释放克隆材质
+				clearWireframeFromMesh(c)
 				if (c.userData._gltfOriginalMaterial) {
 					if (c.material !== c.userData._gltfOriginalMaterial && typeof c.material.dispose === 'function') {
 						c.material.dispose()
 					}
 					c.material = c.userData._gltfOriginalMaterial
 				}
+				// 已恢复原始材质，清除材质库绑定标记
+				delete c.userData._matKey
 			})
-			return true
+			return finish()
 		}
 
 		if (typeof matKey === 'string') {
 			const matCfg = _getMatCfg(viewerId)
 			if (!matCfg) return false
+			if (!matCfg.isLibraryLoaded() && !isHexColor(matKey)) {
+				console.warn('[bimControls] 材质库尚未加载，请确认 material-library.json 已部署且可访问')
+				return false
+			}
 			const mat = matCfg.getMaterialByKey(matKey)
 			if (!mat) return false
 
 			if (mat.isWireframe) {
 				part.traverse((mesh) => {
-					if (mesh.isMesh) matCfg.applyWireframeToMesh(mesh, mat)
+					if (mesh.isMesh) {
+						matCfg.applyWireframeToMesh(mesh, mat)
+						mesh.userData._matKey = matKey
+					}
 				})
-				return true
+				return finish()
 			}
 
 			if (!mat.isMaterial) return false
 			// 应用新材质后，继承当前双面渲染状态
-			const dsEnabled = _doubleSidedState.get(resolveViewerId(viewerId))
+			const dsEnabled = _doubleSidedState.get(_viewerKey(viewerId))
 			part.traverse((c) => {
 				if (c.isMesh) {
+					clearWireframeFromMesh(c)
 					c.material = mat
+					c.userData._matKey = matKey
 					if (dsEnabled) {
 						mat.side = THREE.DoubleSide
 						mat.needsUpdate = true
 					}
 				}
 			})
-			return true
+			return finish()
 		}
 
-		// 外部直接传入材质实例
-		const dsEnabled = _doubleSidedState.get(resolveViewerId(viewerId))
+		// 外部直接传入材质实例，无法通过材质库重建，清除绑定标记
+		const dsEnabled = _doubleSidedState.get(_viewerKey(viewerId))
 		part.traverse((c) => {
 			if (c.isMesh) {
+				clearWireframeFromMesh(c)
 				c.material = matKey
+				delete c.userData._matKey
 				if (dsEnabled && matKey.isMaterial) {
 					matKey.side = THREE.DoubleSide
 					matKey.needsUpdate = true
 				}
 			}
 		})
-		return true
+		return finish()
 	},
 
 	/**
@@ -416,12 +648,51 @@ const bimControls = {
 		}
 
 		if (type === 'glb' || type === 'gltf') {
-			const loader = c.getGltfModelLoader()
-			if (!loader) return
-			for (const model of loader.root.children) {
+			const root = _getGltfRoot(viewerId)
+			if (!root) return
+			for (const model of root.children) {
 				model.visible = visible
 			}
 		}
+	},
+
+	/**
+	 * 按类型获取已加载模型的基本信息（名称、显隐、透明度）。
+	 * @param {'3dtiles'|'glb'|'gltf'} type - 模型类型
+	 * @param {string} [viewerId]
+	 * @returns {Array<{ id: string, name: string, visible: boolean, opacity: number, type: string }>}
+	 *   按加载顺序返回；类型不支持或 viewer 不存在时返回空数组
+	 */
+	getModelsInfoByType(type, viewerId) {
+		const c = getViewer(viewerId)
+		if (!c) return []
+
+		if (type === '3dtiles') {
+			const loader = c.tileModelLoader
+			const opacity = loader.getTilesOpacity()
+			return loader.tilesRenderers.map((tr) => ({
+				id: tr.group.userData.sourceId || '',
+				name: tr.group.userData.displayName || tr.group.userData.sourceId || '',
+				visible: tr.group.visible,
+				opacity,
+				type: '3dtiles',
+			}))
+		}
+
+		if (type === 'glb' || type === 'gltf') {
+			const root = _getGltfRoot(viewerId)
+			if (!root) return []
+			const opacity = _getModelOpacity(viewerId) ?? 1
+			return root.children.map((model) => ({
+				id: model.userData?.sourceId || '',
+				name: model.userData?.displayName || model.name || model.userData?.sourceId || '',
+				visible: model.visible,
+				opacity,
+				type: 'glb',
+			}))
+		}
+
+		return []
 	},
 
 	/**
@@ -433,15 +704,59 @@ const bimControls = {
 		getViewer(viewerId)?.setTilesOpacity(opacity)
 	},
 
+
+
+	/**
+	 * 设置所有已加载 GLB 模型的透明度（0~1），传 1 恢复材质原始透明度。
+	 * 只作用于 gltf-root 下的模型，不影响 3D Tiles / GeoJSON 等图层；
+	 * 后续加载模型或切换部件材质时会自动沿用当前透明度。
+	 * @param {number} opacity
+	 * @param {string} [viewerId]
+	 * @returns {boolean}
+	 */
+	setModelsOpacity(opacity, viewerId) {
+		const root = _getGltfRoot(viewerId)
+		if (!root) return false
+
+		const value = Number(opacity)
+		if (!Number.isFinite(value)) return false
+		const clamped = Math.min(1, Math.max(0, value))
+
+		_modelOpacityState.set(_viewerKey(viewerId), clamped)
+		for (const model of root.children) {
+			_setObjectOpacity(model, clamped)
+		}
+		return true
+	},
+
+	/**
+	 * 获取所有 GLB 模型当前的全局透明度。
+	 * @param {string} [viewerId]
+	 * @returns {number} 未设置时返回 1
+	 */
+	getModelsOpacity(viewerId) {
+		return _getModelOpacity(viewerId) ?? 1
+	},
+
 	/**
 	 * 根据来源 ID 移除模型。
 	 * @param {string} id
 	 * @param {'3dtiles'|'glb'|'gltf'} [type]
+	 * @param {boolean} [clearCache=true] - 是否同步清理该模型在材质配置缓存中的条目
 	 * @param {string} [viewerId]
 	 * @returns {boolean}
 	 */
-	removeModel(id, type, viewerId) {
-		return getViewer(viewerId)?.removeModel(id, type) ?? false
+	removeModel(id, type, clearCache = true, viewerId) {
+		const removed = getViewer(viewerId)?.removeModel(id, type) ?? false
+		// 材质配置只作用于 GLB，移除地形时不能牵连同 id 的模型配置
+		if (removed && clearCache && id && type !== '3dtiles') {
+			const key = _viewerKey(viewerId)
+			const config = _materialConfigCache.get(key)
+			if (Array.isArray(config)) {
+				_materialConfigCache.set(key, filterConfigByModel(config, id))
+			}
+		}
+		return removed
 	},
 
 	/** 获取当前双透视模式状态 */
@@ -452,6 +767,28 @@ const bimControls = {
 	/** 切换双相机透视渲染模式 */
 	setDualPass(enabled, viewerId) {
 		getViewer(viewerId)?.setDualPass(enabled)
+	},
+
+	/**
+	 * 开启/关闭环绕视角约束（把视角锁定在模型范围内，默认关闭）。
+	 * 开启后相机绕模型 360° 自由水平旋转；平移可用但 target 被夹紧在模型范围内；俯仰角受限、缩放收紧。
+	 * @param {boolean} enabled
+	 * @param {object} [options] - 可含 min/max（俯仰角）、azimuthSpan（方位角范围，默认不限制）、radius（包围球半径）、maxDistanceFactor（距离系数）、center（平移夹紧中心，缺省用当前 target）
+	 * @param {string} [viewerId]
+	 */
+	setOrbitConstraint(enabled, options, viewerId) {
+		getViewer(viewerId)?.setOrbitConstraint(!!enabled, options)
+	},
+
+	/**
+	 * 开启/关闭「点击选中部件」。
+	 * 关闭时不高亮、不飞行聚焦；suppressPickEvent=true 时连 onGltfPick / structure-click 也不触发。
+	 * @param {boolean} enabled
+	 * @param {boolean} [suppressPickEvent=false] - 是否抑制拾取事件回调
+	 * @param {string} [viewerId]
+	 */
+	setClickPickEnabled(enabled, suppressPickEvent = false, viewerId) {
+		getViewer(viewerId)?.setClickPickEnabled(!!enabled, !!suppressPickEvent)
 	},
 
 	/**
@@ -490,6 +827,8 @@ const bimControls = {
 		return getViewer(viewerId)?.setGltfGeoOrigin(newGeoInfo) ?? false
 	},
 
+
+
 	// TODO ========== 全局描边 ==========
 
 	/**
@@ -500,6 +839,28 @@ const bimControls = {
 	 */
 	setGlobalOutline(enabled, viewerId) {
 		getViewer(viewerId)?.setGlobalOutline(enabled)
+	},
+
+	/**
+	 * 开启/关闭「遮挡白边」。
+	 *
+	 * BIM 实体照常渲染；只有被地形挡住的部分，其外廓以细白线叠加显示，
+	 * 用于看清被地形掩埋的模型范围。
+	 *
+	 * @param {boolean} enabled
+	 * @param {string} [viewerId]
+	 */
+	setOccludedSilhouette(enabled, viewerId) {
+		getViewer(viewerId)?.setOccludedSilhouette(enabled)
+	},
+
+	/**
+	 * 遮挡白边是否已开启。
+	 * @param {string} [viewerId]
+	 * @returns {boolean}
+	 */
+	getOccludedSilhouette(viewerId) {
+		return getViewer(viewerId)?.getOccludedSilhouette?.() ?? false
 	},
 
 	/**
@@ -531,7 +892,7 @@ const bimControls = {
 		if (!loader) return 0
 
 		// 规范化 viewerId 并记录状态，供后续材质替换时继承
-		const resolvedId = resolveViewerId(viewerId)
+		const resolvedId = _viewerKey(viewerId)
 		_doubleSidedState.set(resolvedId, !!enabled)
 
 		const seen = new Set()
@@ -593,18 +954,21 @@ const bimControls = {
 	 */
 	dispose(viewerId) {
 		if (viewerId !== undefined) {
-			const matCfg = _matCfgCache.get(viewerId)
+			const key = resolveViewerId(viewerId) ?? viewerId
+			const matCfg = _matCfgCache.get(key)
 			if (matCfg) {
 				matCfg.clearCache()
-				_matCfgCache.delete(viewerId)
+				_matCfgCache.delete(key)
 			}
-			_materialConfigCache.delete(viewerId)
-			_doubleSidedState.delete(viewerId)
+			_materialConfigCache.delete(key)
+			_doubleSidedState.delete(key)
+			_modelOpacityState.delete(key)
 		} else {
 			for (const [, matCfg] of _matCfgCache) matCfg.clearCache()
 			_matCfgCache.clear()
 			_materialConfigCache.clear()
 			_doubleSidedState.clear()
+			_modelOpacityState.clear()
 		}
 		window._geoInfoConfig = null
 		window._envConfig = null
@@ -612,3 +976,6 @@ const bimControls = {
 }
 
 export { bimControls }
+
+// 所有场景共用同一套材质库：模块加载后预拉取一次，避免每个 viewer 重复请求
+if (typeof window !== 'undefined') _loadSharedMaterialLibrary()

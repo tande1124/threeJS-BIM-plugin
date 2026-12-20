@@ -40,7 +40,8 @@ bimControls.highlightPart('Wall_001', 'ins-bim-viewer-twin')
 |------|---------|----------|
 | `ready` | `BimViewerController` | 场景初始化完成（DOM 挂载 + 渲染循环启动），可查看器实例 |
 | `gltf-pick` | `Object \| null` | 点击 GLB 模型部件时触发；点击空白处 payload 为 `null` |
-| `label-click` | `Object` | 点击 3D 标签时触发，含 `{ id, name, ... }` |
+| `label-click` | `Object` | 点击标签时触发（3D 标签或文本标签），含 `{ id, name, ... }` |
+| `label-dblclick` | `Object` | 双击标签时触发（3D 标签或文本标签），payload 与 `label-click` 一致 |
 | `model-loaded` | `{ id, url }` | 单个 GLB 模型加载完成 |
 | `error` | `{ type, error, id?, url? }` | 加载失败时触发，`type` 为 `'tileset'` 或 `'gltf'` |
 
@@ -61,6 +62,7 @@ bimControls.highlightPart('Wall_001', 'ins-bim-viewer-twin')
     @ready="onReady"
     @gltf-pick="onPick"
     @label-click="onLabelClick"
+    @label-dblclick="onLabelDblClick"
     @model-loaded="onModelLoaded"
     @error="onError"
 />
@@ -79,6 +81,9 @@ methods: {
     },
     onLabelClick(info) {
         console.log(`点击了标签: ${info.name} (ID: ${info.id})`)
+    },
+    onLabelDblClick(info) {
+        console.log(`双击了标签: ${info.name} (ID: ${info.id})`)
     },
     onModelLoaded({ id, url }) {
         console.log(`模型加载完成: ${id}`)
@@ -119,14 +124,16 @@ bimControls.loadTilesets([
 
 ---
 
-### `loadGltfModels(sources, geoOrigin?, viewerId?)`
+### `loadGltfModels(sources, geoOrigin?, viewerId?, callbacks?)`
 
-依次加载 GLTF/GLB 模型。若之前调用过 `applyMaterialConfig`，会自动将材质配置应用到新加载的模型。
+依次加载 GLTF/GLB 模型。若之前调用过 `applyMaterialConfig`，会自动将材质配置应用到新加载的模型；配置中引用材质库 ID 时会先确保材质库加载完成（纯 `#rrggbb` 色值配置不会触发材质库请求）。
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `sources` | `Array<{id, url, name?, visible?}>` | 模型数据源列表 |
 | `geoOrigin` | `Object` | 可选，地理配准原点（对应 `sceneConfig.geoOrigin`），不传则不做地理配准 |
+| `viewerId` | `string` | 可选，多实例时指定查看器 |
+| `callbacks` | `{ onModelLoaded?, onError? }` | 可选，单个模型加载成功/失败回调 |
 
 **sources 字段说明：**
 
@@ -183,13 +190,19 @@ draw call 与标签数量无关；小批量或带逐条目配置的条目走实�
 |------|------|------|------|
 | `id` | `number \| string` | 是 | 标签唯一 ID |
 | `name` | `string` | 是 | 标签名称（显示在名称牌上） |
-| `longitude` | `number` | 是 | 经度 |
-| `latitude` | `number` | 是 | 纬度 |
+| `x` | `number` | 否 | 场景 X 坐标（米）。`x/y/z` 同时为数字时优先使用，跳过经纬度换算 |
+| `y` | `number` | 否 | 场景 Y 坐标（米） |
+| `z` | `number` | 否 | 场景 Z 坐标（米） |
+| `longitude` | `number` | 否* | 经度（未提供 `x/y/z` 时必填） |
+| `latitude` | `number` | 否* | 纬度（未提供 `x/y/z` 时必填） |
 | `altitude` | `number` | 否 | 高程（米），默认 0 |
 | `status` | `string` | 否 | 标签状态：`'online'`（默认）/ `'offline'`（图标置灰）。运行时可用 `setLabelStatus` 切换 |
 | `image` | `string` | 否 | 逐条目贴图 ID 或路径，**仅当组级 `texture`/`image` 均为空时生效**。同图条目自动归入同一实例桶，实例化收益保留 |
 | `model` | `string` | 否 | 逃生舱：该条目用不同图标模型（走实体路径） |
 | `opts` | `Object` | 否 | 逃生舱：该条目覆盖组级配置（走实体路径） |
+
+> 定位优先级：条目同时提供 `x/y/z` 与经纬度时，以 `x/y/z` 场景坐标为准（不再做 ECEF → 场景换算）；
+> 只提供部分轴或未提供 `x/y/z` 时，回退到 `longitude/latitude/altitude` 换算。
 
 **opts 字段说明（组级共享，按重要程度排列）：**
 
@@ -208,6 +221,12 @@ draw call 与标签数量无关；小批量或带逐条目配置的条目走实�
 | `nameTagScale` | `number` | `1` | 名称牌大小 |
 | `nameTagOrientation` | `string` | `'vertical'` | 名称牌方向：`vertical` / `horizontal` |
 | `nameTagRot` | `number` | `0` | 名称牌旋转角度（度） |
+| `nameTagFontSize` | `number` | `44` | 名称牌字号（px） |
+| `nameTagPadding` | `number[]` | `[15, 26]` | 内边距 `[上下, 左右]`（px），也兼容单个数字（四边相同） |
+| `nameTagBgColor` | `string \| string[]` | 按样式内置 | 背景色：字符串=纯色，`[顶色, 底色]`=纵向渐变。内置值：`glow` 深蓝黑、`plaque` 深色渐变、`bubble` 半透明深蓝 |
+| `nameTagBorderColor` | `string` | 同 `ringColor` | 边框颜色（`plaque` 同时作用于金属边框） |
+| `nameTagBorderWidth` | `number` | `glow` 2.5 / `plaque` 3 / `bubble` 0 | 边框宽度，显式传 `0` 表示无边框 |
+| `nameTagTextColor` | `string` | `glow` 取 `ringColor`，其余 `#ffffff` | 文字颜色（`stacked` 同时作用于字面颜色，侧壁取 `nameTagBorderColor`） |
 | `animEnabled` | `boolean` | `false` | 动画开关 |
 | `animationType` | `string` | `'bounce'` | 动画类型：`bounce` / `rotate` / `both` / `none` |
 | `rippleEnabled` | `boolean` | `true` | 底部涟漪开关 |
@@ -240,6 +259,8 @@ bimControls.renderLabels({
         // 逃生舱：个别异类条目带自己的 opts/model，走实体路径
         { id: 3, name: '防爆球机', longitude: 98.351632, latitude: 29.618925, altitude: 2632.9,
           opts: { texture: 'T0514', scale: 300 } },
+        // 直接用场景坐标定位（x/y/z 同时为数字时优先，忽略经纬度）
+        { id: 4, name: '监控点', x: 1250.5, y: 86.2, z: -430.8 },
     ],
 })
 ```
@@ -264,49 +285,49 @@ bimControls.renderLabels({
 
 | ID | 预览 | 名称 | 文件 | 分类 |
 |----|------|------|------|------|
-| `T0501` | <img src="../../public/assets/model/image/security_computer.jpg" width="48"> | 安防计算机 | `security_computer.jpg` | 设备/服务器 |
-| `T0502` | <img src="../../public/assets/model/image/helmet_tag.jpg" width="48"> | 安全帽型定位标签 | `helmet_tag.jpg` | 定位/标签 |
-| `T0503` | <img src="../../public/assets/model/image/veh_speed.jpg" width="48"> | 车辆测速一体机 | `veh_speed.jpg` | 车辆 |
-| `T0504` | <img src="../../public/assets/model/image/gate_fence.jpg" width="48"> | 车辆道闸（栅栏型） | `gate_fence.jpg` | 道闸/门禁 |
-| `T0505` | <img src="../../public/assets/model/image/gate_straight.jpg" width="48"> | 车辆道闸（直杆型） | `gate_straight.jpg` | 道闸/门禁 |
-| `T0506` | <img src="../../public/assets/model/image/veh_mon.jpg" width="48"> | 车辆监控主体 | `veh_mon.jpg` | 车辆 |
-| `T0507` | <img src="../../public/assets/model/image/veh_pos.jpg" width="48"> | 车载定位终端 | `veh_pos.jpg` | 定位/标签 |
-| `T0508` | <img src="../../public/assets/model/image/settle_ring.jpg" width="48"> | 沉降环 | `settle_ring.jpg` | 工程/安全 |
-| `T0509` | <img src="../../public/assets/model/image/road_warn.jpg" width="48"> | 道路预警机 | `road_warn.jpg` | 工程/安全 |
-| `T0510` | <img src="../../public/assets/model/image/hang_tag.jpg" width="48"> | 吊牌型定位标签 | `hang_tag.jpg` | 定位/标签 |
-| `T0511` | <img src="../../public/assets/model/image/loc_base.jpg" width="48"> | 定位基站 | `loc_base.jpg` | 定位/标签 |
-| `T0512` | <img src="../../public/assets/model/image/ind_veh.jpg" width="48"> | 工业车辆 | `ind_veh.jpg` | 车辆 |
-| `T0513` | <img src="../../public/assets/model/image/cam_bullet.jpg" width="48"> | 固定枪机 | `cam_bullet.jpg` | 摄像头 |
-| `T0514` | <img src="../../public/assets/model/image/cam_expl_dome.jpg" width="48"> | 固定球型摄像头（防爆） | `cam_expl_dome.jpg` | 摄像头 |
-| `T0515` | <img src="../../public/assets/model/image/cam_smart_dome.jpg" width="48"> | 固定智能球型摄像头 | `cam_smart_dome.jpg` | 摄像头 |
-| `T0516` | <img src="../../public/assets/model/image/mgmt_staff.jpg" width="48"> | 管理人员 | `mgmt_staff.jpg` | 人员 |
-| `T0517` | <img src="../../public/assets/model/image/led_screen.jpg" width="48"> | 户外LED大屏 | `led_screen.jpg` | 设备/服务器 |
-| `T0518` | <img src="../../public/assets/model/image/env_mon.jpg" width="48"> | 环境监控 | `env_mon.jpg` | 监测/环境 |
-| `T0519` | <img src="../../public/assets/model/image/concrete_veh.jpg" width="48"> | 混凝土车辆 | `concrete_veh.jpg` | 车辆 |
-| `T0520` | <img src="../../public/assets/model/image/mon_point.jpg" width="48"> | 监测点 | `mon_point.jpg` | 监测/环境 |
-| `T0521` | <img src="../../public/assets/model/image/control_host.jpg" width="48"> | 控制主机 | `control_host.jpg` | 设备/服务器 |
-| `T0522` | <img src="../../public/assets/model/image/flow_meter.jpg" width="48"> | 流量计 | `flow_meter.jpg` | 监测/环境 |
-| `T0523` | <img src="../../public/assets/model/image/ord_veh.jpg" width="48"> | 普通车辆 | `ord_veh.jpg` | 车辆 |
-| `T0524` | <img src="../../public/assets/model/image/crane.jpg" width="48"> | 起重机 | `crane.jpg` | 工程/安全 |
-| `T0525` | <img src="../../public/assets/model/image/weather_mon.jpg" width="48"> | 气象监测 | `weather_mon.jpg` | 监测/环境 |
-| `T0526` | <img src="../../public/assets/model/image/tri_gate.jpg" width="48"> | 三辊闸 | `tri_gate.jpg` | 道闸/门禁 |
-| `T0527` | <img src="../../public/assets/model/image/video_storage.jpg" width="48"> | 视频监控存储设备 | `video_storage.jpg` | 设备/服务器 |
-| `T0528` | <img src="../../public/assets/model/image/video_server.jpg" width="48"> | 视频平台管理服务器 | `video_server.jpg` | 设备/服务器 |
-| `T0529` | <img src="../../public/assets/model/image/comm_terminal.jpg" width="48"> | 收扩机（通讯终端） | `comm_terminal.jpg` | 设备/服务器 |
-| `T0530` | <img src="../../public/assets/model/image/t_crane.jpg" width="48"> | 塔吊 | `t_crane.jpg` | 工程/安全 |
-| `T0531` | <img src="../../public/assets/model/image/gen_veh.jpg" width="48"> | 通用车辆 | `gen_veh.jpg` | 车辆 |
-| `T0532` | <img src="../../public/assets/model/image/soil_gauge.jpg" width="48"> | 土体位移计 | `soil_gauge.jpg` | 监测/环境 |
-| `T0533` | <img src="../../public/assets/model/image/haz_chem.jpg" width="48"> | 危化品 | `haz_chem.jpg` | 工程/安全 |
-| `T0534` | <img src="../../public/assets/model/image/wireless_bridge.jpg" width="48"> | 无线网桥 | `wireless_bridge.jpg` | 设备/服务器 |
-| `T0535` | <img src="../../public/assets/model/image/pressure_vessel.jpg" width="48"> | 压力容器 | `pressure_vessel.jpg` | 工程/安全 |
-| `T0536` | <img src="../../public/assets/model/image/dust_mon.jpg" width="48"> | 扬尘监测 | `dust_mon.jpg` | 监测/环境 |
-| `T0537` | <img src="../../public/assets/model/image/flap_gate.jpg" width="48"> | 翼闸（左中右） | `flap_gate.jpg` | 道闸/门禁 |
-| `T0538` | <img src="../../public/assets/model/image/cam_dome.jpg" width="48"> | 智能轻便型便携球机 | `cam_dome.jpg` | 摄像头 |
-| `T0539` | <img src="../../public/assets/model/image/ai_server.jpg" width="48"> | 智能巡检AI服务器 | `ai_server.jpg` | 设备/服务器 |
-| `T0540` | <img src="../../public/assets/model/image/sewage.jpg" width="48"> | 污水 | `sewage.jpg` | 监测/环境 |
-| `T0541` | <img src="../../public/assets/model/image/dust_noise.jpg" width="48"> | 扬尘噪声 | `dust_noise.jpg` | 监测/环境 |
+| `T0501` | <img src="../../public/cdn/assets/model/image/security_computer.jpg" width="48"> | 安防计算机 | `security_computer.jpg` | 设备/服务器 |
+| `T0502` | <img src="../../public/cdn/assets/model/image/helmet_tag.jpg" width="48"> | 安全帽型定位标签 | `helmet_tag.jpg` | 定位/标签 |
+| `T0503` | <img src="../../public/cdn/assets/model/image/veh_speed.jpg" width="48"> | 车辆测速一体机 | `veh_speed.jpg` | 车辆 |
+| `T0504` | <img src="../../public/cdn/assets/model/image/gate_fence.jpg" width="48"> | 车辆道闸（栅栏型） | `gate_fence.jpg` | 道闸/门禁 |
+| `T0505` | <img src="../../public/cdn/assets/model/image/gate_straight.jpg" width="48"> | 车辆道闸（直杆型） | `gate_straight.jpg` | 道闸/门禁 |
+| `T0506` | <img src="../../public/cdn/assets/model/image/veh_mon.jpg" width="48"> | 车辆监控主体 | `veh_mon.jpg` | 车辆 |
+| `T0507` | <img src="../../public/cdn/assets/model/image/veh_pos.jpg" width="48"> | 车载定位终端 | `veh_pos.jpg` | 定位/标签 |
+| `T0508` | <img src="../../public/cdn/assets/model/image/settle_ring.jpg" width="48"> | 沉降环 | `settle_ring.jpg` | 工程/安全 |
+| `T0509` | <img src="../../public/cdn/assets/model/image/road_warn.jpg" width="48"> | 道路预警机 | `road_warn.jpg` | 工程/安全 |
+| `T0510` | <img src="../../public/cdn/assets/model/image/hang_tag.jpg" width="48"> | 吊牌型定位标签 | `hang_tag.jpg` | 定位/标签 |
+| `T0511` | <img src="../../public/cdn/assets/model/image/loc_base.jpg" width="48"> | 定位基站 | `loc_base.jpg` | 定位/标签 |
+| `T0512` | <img src="../../public/cdn/assets/model/image/ind_veh.jpg" width="48"> | 工业车辆 | `ind_veh.jpg` | 车辆 |
+| `T0513` | <img src="../../public/cdn/assets/model/image/cam_bullet.jpg" width="48"> | 固定枪机 | `cam_bullet.jpg` | 摄像头 |
+| `T0514` | <img src="../../public/cdn/assets/model/image/cam_expl_dome.jpg" width="48"> | 固定球型摄像头（防爆） | `cam_expl_dome.jpg` | 摄像头 |
+| `T0515` | <img src="../../public/cdn/assets/model/image/cam_smart_dome.jpg" width="48"> | 固定智能球型摄像头 | `cam_smart_dome.jpg` | 摄像头 |
+| `T0516` | <img src="../../public/cdn/assets/model/image/mgmt_staff.jpg" width="48"> | 管理人员 | `mgmt_staff.jpg` | 人员 |
+| `T0517` | <img src="../../public/cdn/assets/model/image/led_screen.jpg" width="48"> | 户外LED大屏 | `led_screen.jpg` | 设备/服务器 |
+| `T0518` | <img src="../../public/cdn/assets/model/image/env_mon.jpg" width="48"> | 环境监控 | `env_mon.jpg` | 监测/环境 |
+| `T0519` | <img src="../../public/cdn/assets/model/image/concrete_veh.jpg" width="48"> | 混凝土车辆 | `concrete_veh.jpg` | 车辆 |
+| `T0520` | <img src="../../public/cdn/assets/model/image/mon_point.jpg" width="48"> | 监测点 | `mon_point.jpg` | 监测/环境 |
+| `T0521` | <img src="../../public/cdn/assets/model/image/control_host.jpg" width="48"> | 控制主机 | `control_host.jpg` | 设备/服务器 |
+| `T0522` | <img src="../../public/cdn/assets/model/image/flow_meter.jpg" width="48"> | 流量计 | `flow_meter.jpg` | 监测/环境 |
+| `T0523` | <img src="../../public/cdn/assets/model/image/ord_veh.jpg" width="48"> | 普通车辆 | `ord_veh.jpg` | 车辆 |
+| `T0524` | <img src="../../public/cdn/assets/model/image/crane.jpg" width="48"> | 起重机 | `crane.jpg` | 工程/安全 |
+| `T0525` | <img src="../../public/cdn/assets/model/image/weather_mon.jpg" width="48"> | 气象监测 | `weather_mon.jpg` | 监测/环境 |
+| `T0526` | <img src="../../public/cdn/assets/model/image/tri_gate.jpg" width="48"> | 三辊闸 | `tri_gate.jpg` | 道闸/门禁 |
+| `T0527` | <img src="../../public/cdn/assets/model/image/video_storage.jpg" width="48"> | 视频监控存储设备 | `video_storage.jpg` | 设备/服务器 |
+| `T0528` | <img src="../../public/cdn/assets/model/image/video_server.jpg" width="48"> | 视频平台管理服务器 | `video_server.jpg` | 设备/服务器 |
+| `T0529` | <img src="../../public/cdn/assets/model/image/comm_terminal.jpg" width="48"> | 收扩机（通讯终端） | `comm_terminal.jpg` | 设备/服务器 |
+| `T0530` | <img src="../../public/cdn/assets/model/image/t_crane.jpg" width="48"> | 塔吊 | `t_crane.jpg` | 工程/安全 |
+| `T0531` | <img src="../../public/cdn/assets/model/image/gen_veh.jpg" width="48"> | 通用车辆 | `gen_veh.jpg` | 车辆 |
+| `T0532` | <img src="../../public/cdn/assets/model/image/soil_gauge.jpg" width="48"> | 土体位移计 | `soil_gauge.jpg` | 监测/环境 |
+| `T0533` | <img src="../../public/cdn/assets/model/image/haz_chem.jpg" width="48"> | 危化品 | `haz_chem.jpg` | 工程/安全 |
+| `T0534` | <img src="../../public/cdn/assets/model/image/wireless_bridge.jpg" width="48"> | 无线网桥 | `wireless_bridge.jpg` | 设备/服务器 |
+| `T0535` | <img src="../../public/cdn/assets/model/image/pressure_vessel.jpg" width="48"> | 压力容器 | `pressure_vessel.jpg` | 工程/安全 |
+| `T0536` | <img src="../../public/cdn/assets/model/image/dust_mon.jpg" width="48"> | 扬尘监测 | `dust_mon.jpg` | 监测/环境 |
+| `T0537` | <img src="../../public/cdn/assets/model/image/flap_gate.jpg" width="48"> | 翼闸（左中右） | `flap_gate.jpg` | 道闸/门禁 |
+| `T0538` | <img src="../../public/cdn/assets/model/image/cam_dome.jpg" width="48"> | 智能轻便型便携球机 | `cam_dome.jpg` | 摄像头 |
+| `T0539` | <img src="../../public/cdn/assets/model/image/ai_server.jpg" width="48"> | 智能巡检AI服务器 | `ai_server.jpg` | 设备/服务器 |
+| `T0540` | <img src="../../public/cdn/assets/model/image/sewage.jpg" width="48"> | 污水 | `sewage.jpg` | 监测/环境 |
+| `T0541` | <img src="../../public/cdn/assets/model/image/dust_noise.jpg" width="48"> | 扬尘噪声 | `dust_noise.jpg` | 监测/环境 |
 
-> 图片文件位于 `public/assets/model/image/` 目录下。
+> 图片文件位于 `public/cdn/assets/model/image/` 目录下。
 
 ---
 
@@ -339,6 +360,19 @@ bimControls.applyEnvConfig(sceneConfig.envConfig)
 import materialConfig from './config/material-config.js'
 bimControls.applyMaterialConfig(materialConfig)
 ```
+
+> 条目除 `matKey` 外，也可用 `color` 字段直接指定自定义色值，两者等价；色值支持 `#rrggbbaa` 透明度：
+>
+> ```js
+> [
+>   { modelId: 'rm', meshName: 'Wall_001', matKey: '#ff0000' },
+>   { modelId: 'rm', meshName: 'Wall_002', color: '#00ff00' },
+> ]
+> ```
+>
+> 6 位色值继承全局模型透明度；8 位色值（含 `#rrggbbff`）表示该部件显式指定透明度，不受全局透明度影响。
+>
+> 仅包含自定义色值时不会请求材质库文件。
 
 ---
 
@@ -514,12 +548,15 @@ if (info) {
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `name` | `string` | 网格名称 |
-| `matKey` | `string \| THREE.Material` | 材质库 ID（如 `'m5'`）、线框材质 ID（如 `'m58'`）或 THREE.Material 实例；falsy 值重置为原始材质 |
+| `matKey` | `string \| THREE.Material` | 材质库 ID（如 `'m5'`）、自定义色值（如 `'#ff0000'`、带透明度的 `'#ff000080'`）、线框材质 ID（如 `'m58'`）或 THREE.Material 实例；falsy 值重置为原始材质 |
 | **返回** | `boolean` | 是否成功 |
 
 ```js
 // 使用材质库 ID
 bimControls.setPartMaterial('Wall_001', 'm5')
+
+// 使用自定义色值（无需加载材质库）
+bimControls.setPartMaterial('Wall_001', '#ff0000')
 
 // 使用线框材质
 bimControls.setPartMaterial('Wall_001', 'm58')
@@ -530,6 +567,39 @@ bimControls.setPartMaterial('Wall_001', mat)
 
 // 重置回原始材质
 bimControls.setPartMaterial('Wall_001', '')
+```
+
+> 共享材质库由模块自动预加载；若启动瞬间仍提示未加载，请确认 `material-library.json` 已部署且地址可访问。
+
+---
+
+### `setModelsOpacity(opacity, viewerId?)`
+
+设置所有已加载 GLB 模型的透明度，`1` 恢复材质原始透明度。只作用于 GLB 模型，不影响 3D Tiles、GeoJSON 等图层；后续加载模型或切换部件材质时会自动沿用当前透明度。
+
+材质自身带透明度的构件（玻璃、半透明材质、带 alpha 的自定义色值）以及**贴图材质**都**不受全局值影响**，始终保持自身外观。因此可以把整体设为 `0` 隐藏所有普通构件，再单独给需要展示的构件应用半透明材质或贴图材质。
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `opacity` | `number` | 0~1，超出范围自动夹紧 |
+| **返回** | `boolean` | 是否成功 |
+
+```js
+// 半透明
+bimControls.setModelsOpacity(0.5)
+
+// 恢复
+bimControls.setModelsOpacity(1)
+```
+
+---
+
+### `getModelsOpacity(viewerId?)`
+
+获取所有 GLB 模型当前的全局透明度，未设置时返回 `1`。
+
+```js
+const opacity = bimControls.getModelsOpacity()
 ```
 
 ---
@@ -674,9 +744,38 @@ bimControls.setModelVisibleByType('gltf', true)
 
 ---
 
+### `getModelsInfoByType(type, viewerId?)`
+
+按类型获取已加载模型的基本信息，按加载顺序返回。
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `type` | `'3dtiles' \| 'glb' \| 'gltf'` | 模型类型 |
+| `viewerId` | `string` | 可选，查看器 ID |
+| **返回** | `Array<Object>` | 模型信息列表；无模型或类型不支持时返回 `[]` |
+
+返回项字段：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `id` | `string` | 数据源 ID（加载时传入的 `id`） |
+| `name` | `string` | 显示名称，缺省回退到 `id` |
+| `visible` | `boolean` | 当前显隐 |
+| `opacity` | `number` | 当前透明度，`1` 为不透明 |
+| `type` | `'3dtiles' \| 'glb'` | 实际模型类型 |
+
+```js
+const tiles = bimControls.getModelsInfoByType('3dtiles')
+const glbs = bimControls.getModelsInfoByType('glb')
+```
+
+> 透明度为当前全局设置：3D Tiles 共用 `setTilesOpacity`，GLB 共用 `setModelsOpacity`，因此同类型模型返回的 `opacity` 相同。自带透明度的材质（玻璃/半透明/alpha 色值）不受全局值影响，该字段不代表这些构件的实际透明度。
+
+---
+
 ### `setTilesOpacity(opacity, viewerId?)`
 
-设置所有地形瓦片的透明度。半透明时自动关闭 `depthWrite` 以避免渲染异常，新加载的瓦片也会自动同步当前透明度设置。
+设置所有地形瓦片的透明度。半透明时保留 `depthWrite`（关闭会导致瓦片裙边/前后坡逐层叠加 alpha，出现深浅斑块），新加载的瓦片也会自动同步当前透明度设置。
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
@@ -693,7 +792,48 @@ bimControls.setTilesOpacity(1)
 
 ---
 
-### `removeModel(id, type?, viewerId?)`
+### `setOccludedSilhouette(enabled, viewerId?)`
+
+开启/关闭「遮挡白边」：BIM 实体照常渲染，地形保持不透明；只有**被地形挡住的部分**，其外廓以细白线叠加显示，用于看清被地形掩埋的模型范围。
+
+实现基于 OutlinePass 的可见/隐藏边双色机制：非选中对象（地形）先写入描边专用深度缓冲，BIM 掩码按深度比较区分可见/被遮挡像素；可见边颜色设为黑色（叠加后不可见），隐藏边颜色设为白色并临时收紧线宽/强度，因此屏幕上只会出现被地形遮挡的 BIM 外廓白线。
+
+> 白边只标注“被地形遮挡”的部分，BIM 自身的内部遮挡不会产生白线。
+> 渲染完成后会立即还原 OutlinePass 的颜色与线宽参数，不影响选中部件描边。
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `enabled` | `boolean` | 是否开启 |
+| `viewerId` | `string` | 可选，查看器 ID |
+
+```js
+// 开启遮挡白边
+bimControls.setOccludedSilhouette(true)
+
+// 关闭
+bimControls.setOccludedSilhouette(false)
+```
+
+---
+
+### `getOccludedSilhouette(viewerId?)`
+
+获取遮挡白边是否已开启。
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `viewerId` | `string` | 可选，查看器 ID |
+| **返回** | `boolean` | 是否开启 |
+
+```js
+if (!bimControls.getOccludedSilhouette()) {
+  bimControls.setOccludedSilhouette(true)
+}
+```
+
+---
+
+### `removeModel(id, type?, viewerId?, clearCache?)`
 
 根据来源 ID 移除模型，释放相关资源。
 
@@ -701,6 +841,8 @@ bimControls.setTilesOpacity(1)
 |------|------|------|
 | `id` | `string` | 数据源 ID（加载时传入的 `id`） |
 | `type` | `'3dtiles' \| 'glb' \| 'gltf'` | 可选，模型类型；省略时同时尝试移除 3DTiles 和 GLB |
+| `viewerId` | `string` | 可选，查看器 ID |
+| `clearCache` | `boolean` | 可选，默认 `true`；是否同步清理该模型在材质配置缓存中的条目（移除 3D Tiles 时不生效） |
 | **返回** | `boolean` | 是否成功移除 |
 
 ```js
@@ -710,6 +852,9 @@ bimControls.removeModel('rm-glb', 'glb')
 
 // 不指定类型，自动在两端查找
 bimControls.removeModel('rm-glb')
+
+// 保留该模型的材质配置，便于重新加载后继续沿用
+bimControls.removeModel('rm-glb', 'glb', undefined, false)
 ```
 
 ---
@@ -932,6 +1077,7 @@ bimControls.dispose()
             @ready="onReady"
             @gltf-pick="onPick"
             @label-click="onLabelClick"
+            @label-dblclick="onLabelDblClick"
             @model-loaded="onModelLoaded"
             @error="onError"
         />
@@ -1000,6 +1146,14 @@ export default {
         onLabelClick(info) {
             // 飞行定位到标签
             bimControls.flyToLabel(info.id)
+        },
+
+        /**
+         * 双击标签回调（3D 标签或文本标签）
+         * @param {Object} info - 标签信息，含 { id, name, position, ... }
+         */
+        onLabelDblClick(info) {
+            console.log('双击标签', info)
         },
 
         /**

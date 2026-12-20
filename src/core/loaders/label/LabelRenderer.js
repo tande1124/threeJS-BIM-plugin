@@ -1,8 +1,8 @@
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { disposeObject3D } from '../../../utils/three-dispose'
-import { lonLatHeightToEcef } from '../../../utils/geo-coordinate'
-import { resolveModel, resolveTexture } from '../../../utils/label-assets'
+import { resolveLabelPosition } from '../../../utils/geo-coordinate'
+import { resolveModel, resolveTexture, createNameTag } from '../../../utils/label-assets'
 import { TextLabelRenderer } from './TextLabelRenderer'
 
 // ========== 常量 ==========
@@ -71,6 +71,42 @@ function toGrayColor(color) {
     return new THREE.Color(lum, lum, lum)
 }
 
+/** 图标材质基础亮度缓存（悬停提亮后用于还原）：Material → THREE.Color */
+const _iconBaseColors = new WeakMap()
+
+/**
+ * 把 GLB 模板的受光材质转为 unlit 的 MeshBasicMaterial。
+ * 3D 标签是场景中的 UI，颜色/亮度必须与场景灯光、HDR 环境、曝光度隔离：
+ * - Basic 材质不参与光照计算，也不采样 scene.environment；
+ * - toneMapped=false 跳过 ACES 色调映射与曝光度。
+ * @param {THREE.Material} mat - 原材质（转换后会被释放）
+ * @returns {THREE.Material} unlit 材质
+ */
+function toUnlitMaterial(mat) {
+    mat.toneMapped = false
+    if (mat.isMeshBasicMaterial) {
+        mat.needsUpdate = true
+        return mat
+    }
+
+    const basic = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        map: mat.map || null,
+        alphaMap: mat.alphaMap || null,
+        transparent: !!mat.transparent,
+        opacity: mat.opacity ?? 1,
+        alphaTest: mat.alphaTest || 0,
+        side: mat.side,
+        depthTest: mat.depthTest !== false,
+        depthWrite: mat.depthWrite !== false,
+        vertexColors: !!mat.vertexColors,
+        toneMapped: false,
+    })
+    basic.name = mat.name || ''
+    mat.dispose()
+    return basic
+}
+
 // ========== 默认 opts（组级配置的基底） ==========
 
 const DEFAULT_OPTS = {
@@ -82,13 +118,13 @@ const DEFAULT_OPTS = {
     ringColor: '#fff',            // 圆环/涟漪/名称牌主题色
     scale: 200,                    // 整体缩放
     labelHeight: 0.2,              // 图标离地高度
-    emissiveBoost: 0.5,            // 自发光增亮强度（0=关闭，建议 0.2~0.5）
+    emissiveBoost: 1,              // unlit 亮度乘子（≤1=图标原色，>1 提亮）
     showName: true,                // 是否显示名称牌
     // ---- 交互控制 ----
     pointerEvents: false,          // 是否响应鼠标事件（true=拦截点击/悬停，false=允许穿透）
     highlightColor: '#adff2f',     // 标签边缘高亮颜色（默认黄绿色），悬停时显示
     highlightIcon: true,           // 悬停时是否高亮图标本身（通过增强自发光）
-    highlightEmissiveBoost: 1.5,   // 悬停时图标的自发光增强倍数（默认 1.5 倍）
+    highlightEmissiveBoost: 1.5,   // 悬停时图标的亮度增强倍数（unlit color 乘子）
     renderOrder: 0,                // 渲染顺序（值越大越后渲染，用于解决标签重叠问题）
     autoFlyOnClick: false,         // 点击标签时是否自动飞行到标签位置（默认 false，不改变相机位置）
     // ---- 名称牌 ----
@@ -97,6 +133,13 @@ const DEFAULT_OPTS = {
     nameTagScale: 1,               // 名称牌大小
     nameTagOrientation: 'vertical',// vertical | horizontal
     nameTagRot: 0,                 // 名称牌旋转角度（度）
+    // ---- 名称牌样式（null=使用样式内置默认值） ----
+    nameTagFontSize: null,         // 字号（px），默认 44
+    nameTagPadding: null,          // [上下, 左右] 内边距（px），默认 [15, 26]
+    nameTagBgColor: null,          // 背景色：纯色或 [顶色, 底色] 渐变，默认按样式内置
+    nameTagBorderColor: null,      // 边框颜色，默认跟随 ringColor
+    nameTagBorderWidth: null,      // 边框宽度，默认 glow 2.5 / plaque 3 / bubble 0；0=无边框
+    nameTagTextColor: null,        // 文字颜色，默认 glow 取主题色、其余白色
     // ---- 动画与效果 ----
     animEnabled: false,             // 动画开关
     animationType: 'bounce',       // bounce | rotate | both | none
@@ -113,7 +156,7 @@ function createRing(color = '#88ddff') {
     for (const part of RING_PARTS) {
         const material = new THREE.MeshBasicMaterial({
             color, transparent: true, opacity: part.opacity,
-            side: THREE.DoubleSide, depthWrite: false,
+            side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
         })
         const mesh = new THREE.Mesh(part.geometry, material)
         mesh.rotation.x = -Math.PI / 2
@@ -134,7 +177,7 @@ function createRipples(color = '#88ddff') {
     for (let i = 0; i < 2; i++) {
         const mat = new THREE.MeshBasicMaterial({
             color, transparent: true, opacity: 0,
-            side: THREE.DoubleSide, depthWrite: false,
+            side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
         })
         const ripple = new THREE.Mesh(RIPPLE_GEO, mat)
         ripple.rotation.x = -Math.PI / 2
@@ -165,6 +208,7 @@ function createHighlightRing(color = '#adff2f') {
         opacity: 0.9,
         side: THREE.DoubleSide,
         depthWrite: false,
+        toneMapped: false,
     })
     
     const highlight = new THREE.Mesh(highlightGeo, highlightMat)
@@ -176,145 +220,27 @@ function createHighlightRing(color = '#adff2f') {
     return highlight
 }
 
-// ========== 辅助：名称牌（Canvas Sprite） ==========
-
-const NAME_TAG_FONT = '600 44px "PingFang SC", "Microsoft YaHei", Arial, sans-serif'
-const NAME_TAG_PADDING = 26
-const NAME_TAG_HEIGHT = 0.5
-
-function measureText(text) {
-    const ctx = document.createElement('canvas').getContext('2d')
-    ctx.font = NAME_TAG_FONT
-    return Math.ceil(ctx.measureText(text).width)
-}
-
-function roundRect(ctx, x, y, w, h, r) {
-    ctx.beginPath()
-    ctx.moveTo(x + r, y)
-    ctx.arcTo(x + w, y, x + w, y + h, r)
-    ctx.arcTo(x + w, y + h, x, y + h, r)
-    ctx.arcTo(x, y + h, x, y, r)
-    ctx.arcTo(x, y, x + w, y, r)
-    ctx.closePath()
-}
-
-/**
- * 创建名称牌 Sprite。
- * @param {string} text - 显示文字
- * @param {string} accent - 主题色
- * @param {string} style - 'bubble' 气泡牌 | 'glow' 光晕牌 | 'plaque' 名牌 | 'stacked' 立体字
- * @returns {THREE.Sprite}
- */
-function createNameTag(text, accent = '#88ddff', style = 'plaque') {
-    const textW = measureText(text)
-    const bgW = textW + NAME_TAG_PADDING * 2
-    const bgH = Math.ceil(44 * 1.7)
-    const triH = style === 'bubble' ? Math.round(bgH * 0.24) : 0
-    const nativeDpr = window.devicePixelRatio || 1;
-    const maxCanvasSize = 2048;
-    
-    // 先计算理论尺寸
-    let theoreticalWidth = bgW * nativeDpr;
-    let theoreticalHeight = (bgH + triH) * nativeDpr;
-    
-    // 如果超出限制，动态调整 DPR
-    let dpr = nativeDpr;
-    if (theoreticalWidth > maxCanvasSize || theoreticalHeight > maxCanvasSize) {
-        dpr = Math.min(
-            maxCanvasSize / bgW,
-            maxCanvasSize / (bgH + triH),
-            2 // 硬上限
-        );
-        console.warn(
-            `[LabelRenderer] Canvas size ${theoreticalWidth.toFixed(0)}x${theoreticalHeight.toFixed(0)} exceeds limit, ` +
-            `using DPR ${dpr.toFixed(2)} instead of ${nativeDpr.toFixed(2)}`
-        );
-    }
-
-    const canvas = document.createElement('canvas')
-    canvas.width = bgW * dpr
-    canvas.height = (bgH + triH) * dpr
-    const ctx = canvas.getContext('2d')
-    ctx.scale(dpr, dpr)
-    ctx.font = NAME_TAG_FONT
-    ctx.textBaseline = 'middle'
-
-    if (style === 'glow') {  // 银辉样式
-        ctx.fillStyle = 'rgba(6, 6, 18, 0.78)'
-        roundRect(ctx, 0, 0, bgW, bgH, bgH / 2)
-        ctx.fill()
-        ctx.shadowColor = accent
-        ctx.shadowBlur = 14
-        ctx.strokeStyle = accent
-        ctx.lineWidth = 2.5
-        roundRect(ctx, 0, 0, bgW, bgH, bgH / 2)
-        ctx.stroke()
-        ctx.fillStyle = accent
-        ctx.fillText(text, NAME_TAG_PADDING, bgH / 2)
-    } else if (style === 'plaque') {
-        // 铭牌面板：深色渐变底 + 主题色内描边 + 白字（作为盒体正面贴图）
-        const grad = ctx.createLinearGradient(0, 0, 0, bgH);
-        grad.addColorStop(0, 'rgba(32, 36, 56, 0.98)');
-        grad.addColorStop(1, 'rgba(12, 14, 26, 0.98)');
-        ctx.fillStyle = grad;
-        roundRect(ctx, 0, 0, bgW, bgH, 8);
-        ctx.fill();
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 3;
-        roundRect(ctx, 4, 4, bgW - 8, bgH - 8, 6);
-        ctx.stroke();
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(text, NAME_TAG_PADDING, bgH / 2);
-    } else {
-        // bubble: 胶囊底 + 左侧竖条 + 底部三角
-        ctx.fillStyle = 'rgba(10, 10, 26, 0.72)'
-        roundRect(ctx, 0, 0, bgW, bgH, bgH / 2)
-        ctx.fill()
-        ctx.fillStyle = accent
-        roundRect(ctx, 10, bgH / 2 - 10, 4, 20, 2)
-        ctx.fill()
-        ctx.beginPath()
-        ctx.moveTo(bgW / 2 - 9, bgH - 1)
-        ctx.lineTo(bgW / 2 + 9, bgH - 1)
-        ctx.lineTo(bgW / 2, bgH + triH - 2)
-        ctx.closePath()
-        ctx.fill()
-        ctx.fillStyle = '#ffffff'
-        ctx.fillText(text, NAME_TAG_PADDING, bgH / 2)
-    }
-
-    const texture = new THREE.CanvasTexture(canvas)
-    texture.colorSpace = THREE.SRGBColorSpace
-    texture.anisotropy = 4
-
-    const sprite = new THREE.Sprite(
-        new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false }),
-    )
-    sprite.scale.set(NAME_TAG_HEIGHT * canvas.width / canvas.height, NAME_TAG_HEIGHT, 1)
-    sprite.userData.isNameTag = true
-    return sprite
-}
-
 // ========== 归一化标签数据 ==========
 
 /**
  * 把 list 条目归一化成两条渲染路径共用的记录。
  *
- * 只在这里做一次 opts 合并、贴图解析和经纬度→场景换算，
+ * 只在这里做一次 opts 合并、贴图解析和位置解析（x/y/z 优先，缺失时经纬度 → 场景），
  * 实体路径（createLabel）与实例桶（createBucket）都只消费该记录，
  * 避免同一套规则在两条路径里各写一遍、日后逐渐漂移。
  *
  * @param {Object} item - list 中的一项
- * @param {THREE.Matrix4} ecefToScene - ECEF → 场景变换
+ * @param {THREE.Matrix4|null} ecefToScene - ECEF → 场景变换
  * @param {Object} baseOpts - 组级 opts 已合并 DEFAULT_OPTS 的结果（全体共享，勿修改）
- * @returns {Object} 归一化记录
+ * @returns {Object|null} 归一化记录；经纬度条目缺少变换时返回 null
  */
 function normalizeLabel(item, ecefToScene, baseOpts) {
     // 无逐条目覆盖时直接共享组级 opts，避免上万条标签各复制一份配置
     const opts = item.opts ? { ...baseOpts, ...item.opts } : baseOpts
 
-    const position = lonLatHeightToEcef(item.longitude, item.latitude, item.altitude ?? 0)
-    position.applyMatrix4(ecefToScene)
+    // 场景坐标 x/y/z 优先；缺失时经纬度 → ECEF → 场景
+    const position = resolveLabelPosition(item, ecefToScene)
+    if (!position) return null
 
     // 容器矩阵 = T(位置) · Ry(rotation) · S(scale)
     const containerMatrix = new THREE.Matrix4().compose(
@@ -411,10 +337,10 @@ class EntityLabelBackend {
 
         if (anim.highlightRing) anim.highlightRing.visible = visible
 
-        // 同时高亮图标本身（增强自发光）
+        // 同时高亮图标本身（unlit 亮度乘子）
         if (label.userData.highlightIcon !== false) {
             const boostFactor = label.userData.highlightEmissiveBoost || 1.5
-            this.owner._setIconEmissiveBoost(label, visible, boostFactor)
+            this.owner._setIconBrightnessBoost(label, visible, boostFactor)
         }
         // 悬停标签渲染在最上层
         this.owner._setHoverRenderOrder(label, visible)
@@ -486,7 +412,7 @@ class InstancedLabelBackend {
 /**
  * 3D 标签渲染器。
  *
- * 加载 GLB 图标模板，根据配置在指定经纬度/高程处放置标签，
+ * 加载 GLB 图标模板，根据配置在指定场景坐标 x/y/z 或经纬度/高程处放置标签，
  * 包含底部圆环 + 涟漪动画 + 弹跳/旋转 + 名称牌。
  *
  * 标签按图层组（type）组织，支持按组显隐。
@@ -527,6 +453,9 @@ export class LabelRenderer {
     /** 实例桶 Map<type, bucket>：大批量同配置标签的 InstancedMesh 集合 */
     buckets = new Map()
 
+    /** glow 名称牌材质集合（呼吸动画每帧更新透明度） */
+    glowNameTagMaterials = new Set()
+
     /** 文本标签渲染器（CSS2D/DOM，独立职责，见 TextLabelRenderer） */
     textLabelRenderer = null
 
@@ -552,6 +481,8 @@ export class LabelRenderer {
     pickCamera = null
     pickDomElement = null
     pickPointerStart = new THREE.Vector2()
+    /** 上一次点击命中的标签 ID（用于从 click.detail 识别 3D 标签双击） */
+    _lastClickId = null
     /** 当前悬停的标签 ID（用于检测进出） */
     hoveredLabelId = null
     /** API 触发的高亮标签 ID（区别于鼠标悬停） */
@@ -567,12 +498,13 @@ export class LabelRenderer {
         deps.scene.add(this.root)
 
         // 文本标签（CSS2D/DOM）是独立职责，单独一个渲染器。
-        // 两者只通过回调联系：点击文本标签前先清 3D 标签高亮，点击信息交给上层。
+        // 两者只通过回调联系：点击文本标签前先清 3D 标签高亮，点击/双击信息交给上层。
         this.textLabelRenderer = new TextLabelRenderer({
             scene: deps.scene,
             getEcefToSceneTransform: () => deps.getEcefToSceneTransform?.(),
             onBeforeActivate: () => this.clearLabelHighlight(),
             onClick: (info) => deps.onLabelClick?.(info),
+            onDblClick: (info) => deps.onLabelDblClick?.(info),
         })
     }
 
@@ -601,6 +533,26 @@ export class LabelRenderer {
             const sceneRoot = gltf.scene
             this.iconCache.set(url, sceneRoot)
 
+            // 标签是场景中的 UI：模板材质统一转 unlit 并关闭阴影，
+            // 避免被场景灯光 / HDR 环境 / 曝光度改变颜色与亮度
+            const converted = new Map()
+            sceneRoot.traverse((node) => {
+                if (!node.isMesh || !node.material) return
+                node.castShadow = false
+                node.receiveShadow = false
+                const isArray = Array.isArray(node.material)
+                const mats = isArray ? node.material : [node.material]
+                const next = mats.map((mat) => {
+                    let unlit = converted.get(mat)
+                    if (!unlit) {
+                        unlit = toUnlitMaterial(mat)
+                        converted.set(mat, unlit)
+                    }
+                    return unlit
+                })
+                node.material = isArray ? next : next[0]
+            })
+
             // 提取命名标签节点
             const templateNames = []
             sceneRoot.traverse((node) => {
@@ -609,9 +561,6 @@ export class LabelRenderer {
                     name.includes('标签_') || name.includes('Label_') || name.includes('label_')
                 if (isLabel && !this.templates.has(name)) {
                     const cloned = node.clone(true)
-                    cloned.traverse((c) => {
-                        if (c.isMesh) { c.castShadow = true; c.receiveShadow = true }
-                    })
                     this.templates.set(name, cloned)
                     templateNames.push(name)
                 }
@@ -620,9 +569,6 @@ export class LabelRenderer {
             // 如果该文件没有命名节点，以 URL 最后一段为 key 存整个场景
             if (templateNames.length === 0) {
                 const key = url.split('/').pop().replace('.glb', '')
-                sceneRoot.traverse((c) => {
-                    if (c.isMesh) { c.castShadow = true; c.receiveShadow = true }
-                })
                 this.templates.set(key, sceneRoot)
                 templateNames.push(key)
             }
@@ -697,11 +643,8 @@ export class LabelRenderer {
 
         // 等待地形就绪
         await this.deps.whenTerrainReady?.()
-        const ecefToScene = this.deps.getEcefToSceneTransform?.()
-        if (!ecefToScene) {
-            console.warn('[LabelRenderer] ECEF → 场景变换不可用，无法定位标签。')
-            return
-        }
+        // 场景坐标 x/y/z 条目不依赖该变换；经纬度条目在缺少变换时逐条跳过
+        const ecefToScene = this.deps.getEcefToSceneTransform?.() ?? null
 
         // ---- 归一化 + 分流（两条路径从这里开始只消费 record） ----
         // - 带 opts/model 的条目走实体路径（逃生舱），不进实例桶；
@@ -711,6 +654,10 @@ export class LabelRenderer {
         const byTexture = new Map()  // 贴图 URL -> 归一化记录列表
         for (const item of list) {
             const record = normalizeLabel(item, ecefToScene, baseOpts)
+            if (!record) {
+                console.warn(`[LabelRenderer] ECEF → 场景变换不可用，且条目 ${item.id} 未提供 x/y/z，已跳过。`)
+                continue
+            }
             if (item.opts || item.model) {
                 escape.push(record)
                 continue
@@ -873,7 +820,7 @@ export class LabelRenderer {
 
         // ---- 名称牌 ----
         if (opts.showName && record.name) {
-            const nameTag = createNameTag(record.name, opts.ringColor, opts.nameTagStyle)
+            const nameTag = createNameTag(record.name, opts)
             if (opts.nameTagOrientation === 'horizontal') {
                 // 水平模式：名称牌平放，沿 nameTagRot 方向水平偏移
                 nameTag.rotation.order = 'YXZ'
@@ -888,10 +835,18 @@ export class LabelRenderer {
                 // 垂直模式（默认）：沿竖直方向抬高
                 nameTag.position.set(0, labelHeight + opts.nameTagHeight, 0)
                 if (opts.nameTagRot) {
-                    nameTag.material.rotation = THREE.MathUtils.degToRad(opts.nameTagRot)
+                    // Sprite 用材质旋转；3D 名称牌（Group）绕 Z 轴在自身平面内旋转
+                    if (nameTag.material) {
+                        nameTag.material.rotation = THREE.MathUtils.degToRad(opts.nameTagRot)
+                    } else {
+                        nameTag.rotation.z = THREE.MathUtils.degToRad(opts.nameTagRot)
+                    }
                 }
             }
             nameTag.scale.multiplyScalar(opts.nameTagScale)
+            if (nameTag.userData.nameTagMaterial) {
+                this.glowNameTagMaterials.add(nameTag.userData.nameTagMaterial)
+            }
             container.add(nameTag)
         }
 
@@ -987,45 +942,38 @@ export class LabelRenderer {
     }
 
     /**
-     * 给图标应用贴图 + 自发光增亮（实体路径）。
-     * 离线时贴图换用灰度版本；自发光用贴图本身作 emissiveMap，
-     * 发射出贴图颜色而非叠加白色，不改变色相只提升亮度。
+     * 给图标应用贴图 + unlit 亮度（实体路径）。
+     * 图标材质在模板加载时已统一转为 MeshBasicMaterial 并关闭 toneMapped，
+     * 不再受场景灯光、环境贴图、曝光度影响；此处只处理贴图与亮度乘子。
+     * 离线时贴图换用灰度版本。
      * 注意：调用方需确保材质已克隆（不会共享），否则多标签会互相覆盖。
      * @param {THREE.Object3D} icon - 图标对象
      * @param {string} textureUrl - resolveTexture 的结果（空则不贴图）
      * @param {boolean} offline - 是否离线（置灰）
-     * @param {number} emissiveBoost - 自发光强度（0=关闭）
+     * @param {number} brightness - 亮度乘子（≤1=图标原色，>1 提亮）
      */
-    applyIconMaterials(icon, textureUrl, offline, emissiveBoost) {
-        if (textureUrl) {
-            const tex = offline ? this.loadGrayscaleTexture(textureUrl) : this.loadTexture(textureUrl)
-            icon.traverse((child) => {
-                if (child.isMesh && child.material) {
-                    const mats = Array.isArray(child.material) ? child.material : [child.material]
-                    mats.forEach((mat) => {
-                        if ('map' in mat) {
-                            mat.map = tex
-                            mat.needsUpdate = true
-                        }
-                    })
+    applyIconMaterials(icon, textureUrl, offline, brightness = 1) {
+        const tex = textureUrl
+            ? (offline ? this.loadGrayscaleTexture(textureUrl) : this.loadTexture(textureUrl))
+            : null
+        // 标签是 UI，原色为基准：低于 1 的值不压暗，仅允许提亮
+        const boost = brightness > 1 ? brightness : 1
+
+        icon.traverse((child) => {
+            if (!child.isMesh || !child.material) return
+            const mats = Array.isArray(child.material) ? child.material : [child.material]
+            mats.forEach((mat) => {
+                if (tex && 'map' in mat) {
+                    mat.map = tex
+                    mat.needsUpdate = true
                 }
-            })
-        }
-        if (emissiveBoost > 0) {
-            icon.traverse((child) => {
-                if (child.isMesh && child.material) {
-                    const mats = Array.isArray(child.material) ? child.material : [child.material]
-                    mats.forEach((mat) => {
-                        if ('emissive' in mat) {
-                            mat.emissive = new THREE.Color(0xffffff)
-                            mat.emissiveMap = mat.map || null
-                            mat.emissiveIntensity = emissiveBoost
-                            mat.needsUpdate = true
-                        }
-                    })
+                if (mat.color) {
+                    mat.color.setScalar(boost)
+                    _iconBaseColors.set(mat, mat.color.clone())
                 }
+                mat.toneMapped = false
             })
-        }
+        })
     }
 
     // ========== 实例桶（大批量同配置标签） ==========
@@ -1119,16 +1067,13 @@ export class LabelRenderer {
                     if ('map' in mat) mat.map = tex
                 })
             }
-            if (opts.emissiveBoost > 0) {
-                materials.forEach((mat) => {
-                    if ('emissive' in mat) {
-                        mat.emissive = new THREE.Color(0xffffff)
-                        mat.emissiveMap = mat.map || null
-                        mat.emissiveIntensity = opts.emissiveBoost
-                    }
-                })
-            }
-            materials.forEach((mat) => this.patchIconMaterial(mat, bucket))
+            // unlit 亮度：以贴图原色为基准，≤1 不压暗，仅 >1 提亮
+            const brightness = opts.emissiveBoost > 1 ? opts.emissiveBoost : 1
+            materials.forEach((mat) => {
+                if (mat.color) mat.color.setScalar(brightness)
+                mat.toneMapped = false
+                this.patchIconMaterial(mat, bucket)
+            })
 
             // 几何体必须克隆：逐实例 attribute（aGray）挂在几何体上，
             // 不同桶实例数不同，直接复用模板几何体会互相覆盖
@@ -1161,7 +1106,7 @@ export class LabelRenderer {
         for (const part of RING_PARTS) {
             const material = new THREE.MeshBasicMaterial({
                 color: opts.ringColor, transparent: true, opacity: part.opacity,
-                side: THREE.DoubleSide, depthWrite: false,
+                side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
             })
             const im = new THREE.InstancedMesh(part.geometry, material, count)
             im.name = `label-ring:${type}`
@@ -1181,7 +1126,7 @@ export class LabelRenderer {
         if (opts.rippleEnabled) {
             const material = new THREE.MeshBasicMaterial({
                 color: opts.ringColor, transparent: true, opacity: 0,
-                side: THREE.DoubleSide, depthWrite: false,
+                side: THREE.DoubleSide, depthWrite: false, toneMapped: false,
             })
             this.patchRippleMaterial(material, bucket)
             // aPhase 为逐实例 attribute，涟漪几何体同样每桶独立
@@ -1209,6 +1154,7 @@ export class LabelRenderer {
             opacity: 0.9,
             side: THREE.DoubleSide,
             depthWrite: false,
+            toneMapped: false,
         })
         const highlightIm = new THREE.InstancedMesh(highlightGeo, highlightMat, count)
         highlightIm.name = `label-highlight:${type}`
@@ -1261,16 +1207,22 @@ export class LabelRenderer {
                 }
             }
 
-            // ---- 名称牌 Sprite（文字各异，不实例化；挂 group 随组统一释放） ----
+            // ---- 名称牌（文字各异，不实例化；挂 group 随组统一释放） ----
             if (opts.showName && record.name) {
-                const sprite = createNameTag(record.name, opts.ringColor, opts.nameTagStyle)
+                const sprite = createNameTag(record.name, opts)
+                const isSprite = !!sprite.isSprite
                 const vertical = opts.nameTagOrientation !== 'horizontal'
                 if (!vertical) {
                     sprite.rotation.order = 'YXZ'
                     sprite.rotation.y = THREE.MathUtils.degToRad(opts.nameTagRot)
                     sprite.rotation.x = -Math.PI / 2
                 } else if (opts.nameTagRot) {
-                    sprite.material.rotation = THREE.MathUtils.degToRad(opts.nameTagRot)
+                    // Sprite 用材质旋转；3D 名称牌（Group）绕 Z 轴在自身平面内旋转
+                    if (sprite.material) {
+                        sprite.material.rotation = THREE.MathUtils.degToRad(opts.nameTagRot)
+                    } else {
+                        sprite.rotation.z = THREE.MathUtils.degToRad(opts.nameTagRot)
+                    }
                 }
                 const tag = {
                     sprite,
@@ -1282,10 +1234,14 @@ export class LabelRenderer {
                         ? opts.labelHeight + opts.nameTagHeight
                         : opts.nameTagHeight,
                     rotY: THREE.MathUtils.degToRad(opts.rotation + opts.nameTagRot),
-                    baseW: sprite.scale.x * opts.nameTagScale,
-                    baseH: sprite.scale.y * opts.nameTagScale,
+                    // Sprite 的宽高取自画布比例；3D 名称牌（Group）按等比缩放
+                    baseW: (isSprite ? sprite.scale.x : 1) * opts.nameTagScale,
+                    baseH: (isSprite ? sprite.scale.y : 1) * opts.nameTagScale,
                 }
-                sprite.layers.set(2)
+                sprite.traverse((c) => c.layers.set(2))
+                if (sprite.userData.nameTagMaterial) {
+                    this.glowNameTagMaterials.add(sprite.userData.nameTagMaterial)
+                }
                 bucket.sprites.push(tag)
                 group.add(sprite)
                 this.applyBucketTagTransform(tag, this.scaleMultiplier)
@@ -1320,7 +1276,7 @@ export class LabelRenderer {
     /**
      * 图标材质 shader 补丁：
      * - uScale：自适应缩放倍率（uniform，倍率变化零矩阵重写）；
-     * - aGray：逐实例离线置灰（含自发光，避免离线图标仍然发亮）。
+     * - aGray：逐实例离线置灰（贴图采样后再灰度化，保证图标颜色真正变灰）。
      * 灰度权重与实体路径 loadGrayscaleTexture 一致（Rec.601）。
      */
     patchIconMaterial(material, bucket) {
@@ -1331,13 +1287,11 @@ export class LabelRenderer {
                 .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGray = aGray;\ntransformed *= uScale;')
             shader.fragmentShader = shader.fragmentShader
                 .replace('#include <common>', '#include <common>\nvarying float vGray;')
+                // MeshBasicMaterial 中 color_fragment 位于 map_fragment 之后，
+                // 在此置灰可同时覆盖贴图颜色与顶点色
                 .replace('#include <color_fragment>', `#include <color_fragment>
                     float lum = dot(diffuseColor.rgb, vec3(${GRAY_LUMA.join(', ')}));
                     diffuseColor.rgb = mix(diffuseColor.rgb, vec3(lum), vGray);`)
-                // 自发光置灰：MeshBasicMaterial 无该 include，replace 自动跳过
-                .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-                    float elum = dot(totalEmissiveRadiance, vec3(${GRAY_LUMA.join(', ')}));
-                    totalEmissiveRadiance = mix(totalEmissiveRadiance, vec3(elum), vGray);`)
         }
     }
 
@@ -1373,7 +1327,8 @@ export class LabelRenderer {
      */
     applyBucketTagTransform(tag, multiplier) {
         const s = tag.baseScale * multiplier
-        tag.sprite.scale.set(tag.baseW * s, tag.baseH * s, 1)
+        // z 轴同倍缩放：Sprite 无影响，3D 名称牌需要保持厚度比例
+        tag.sprite.scale.set(tag.baseW * s, tag.baseH * s, tag.baseW * s)
         if (tag.vertical) {
             tag.sprite.position.set(tag.position.x, tag.position.y + tag.lift * s, tag.position.z)
         } else {
@@ -1501,6 +1456,11 @@ export class LabelRenderer {
             }
 
             this.root.remove(group)
+            // glow 名称牌材质随组释放前先解除动画引用
+            group.traverse((c) => {
+                const mat = c.userData?.nameTagMaterial
+                if (mat) this.glowNameTagMaterials.delete(mat)
+            })
             disposeObject3D(group)
             this.groups.delete(t)
         }
@@ -1519,6 +1479,12 @@ export class LabelRenderer {
     update(elapsedTime) {
         const delta = elapsedTime - this.prevTime
         this.prevTime = elapsedTime
+
+        // ---- glow 名称牌呼吸动画（与参考实现一致） ----
+        if (this.glowNameTagMaterials.size > 0) {
+            const opacity = 0.82 + 0.18 * Math.sin(elapsedTime * 2.2)
+            for (const mat of this.glowNameTagMaterials) mat.opacity = opacity
+        }
 
         // ---- 自适应缩放：根据相机距离动态调整标签大小 ----
         const camera = this.deps.getCamera?.()
@@ -1754,6 +1720,13 @@ export class LabelRenderer {
             event.stopPropagation()
             event.preventDefault()
         }
+        // 双击识别：浏览器连击时 click.detail 递增，且需命中同一标签
+        if (event.detail > 1 && this._lastClickId === info.id) {
+            this._lastClickId = null
+            this.deps.onLabelDblClick?.(info)
+            return
+        }
+        this._lastClickId = info.id
         // 飞行/高亮由上层决定（见 InsBimViewer 的 label-click 处理），
         // 渲染器只负责拾取与回调，不再自己持有相机控制器
         this.deps.onLabelClick?.(info)
@@ -1941,38 +1914,27 @@ export class LabelRenderer {
     }
 
     /**
-     * 增强图标的自发光强度（用于悬停高亮）。
+     * 调整图标 unlit 亮度（用于悬停高亮）。
+     * Basic 材质没有 emissive，通过 color 乘子提亮，只改变亮度不改变色相。
      * @param {THREE.Group} labelGroup - 标签容器对象
      * @param {boolean} enabled - 是否启用增强
-     * @param {number} boostFactor - 自发光增强倍数
+     * @param {number} boostFactor - 亮度增强倍数
      * @private
      */
-    _setIconEmissiveBoost(labelGroup, enabled, boostFactor = 1.5) {
+    _setIconBrightnessBoost(labelGroup, enabled, boostFactor = 1.5) {
         if (!labelGroup) return
-        
-        // 遍历标签容器的所有子节点，找到 Mesh 并调整自发光
+
         labelGroup.traverse((child) => {
-            if (child.isMesh && child.material) {
-                const materials = Array.isArray(child.material) ? child.material : [child.material]
-                
-                for (const material of materials) {
-                    if (material.emissive) {
-                        // 保存原始自发光值
-                        if (!child.userData._originalEmissive) {
-                            child.userData._originalEmissive = material.emissive.clone()
-                        }
-                        
-                        if (enabled) {
-                            // 增强自发光：原始值 * boostFactor
-                            const original = child.userData._originalEmissive
-                            material.emissive.copy(original).multiplyScalar(boostFactor)
-                        } else {
-                            // 恢复原始自发光
-                            if (child.userData._originalEmissive) {
-                                material.emissive.copy(child.userData._originalEmissive)
-                            }
-                        }
-                    }
+            if (!child.isMesh || !child.material) return
+            const materials = Array.isArray(child.material) ? child.material : [child.material]
+
+            for (const material of materials) {
+                const base = _iconBaseColors.get(material)
+                if (!base || !material.color) continue
+                if (enabled) {
+                    material.color.copy(base).multiplyScalar(boostFactor)
+                } else {
+                    material.color.copy(base)
                 }
             }
         })
@@ -2032,6 +1994,7 @@ export class LabelRenderer {
         this.groups.clear()
         this.labels = []
         this.entriesById.clear()
+        this.glowNameTagMaterials.clear()
 
         // 释放图标模板缓存（GLB 场景 / 克隆节点）。clone 与 sceneRoot 共享 geometry/material，
         // 归并去重后统一释放，避免纯 clear 导致的 GPU 资源泄漏。

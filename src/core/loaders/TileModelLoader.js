@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { TilesRenderer } from '3d-tiles-renderer'
 import { GLTFExtensionsPlugin, ReorientationPlugin } from '3d-tiles-renderer/three/plugins'
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
+import { getRenderPreset } from '../../utils/render-level'
 
 // ========== KTX2 压缩贴图支持 ==========
 
@@ -74,6 +75,13 @@ export class TileModelLoader {
 
     /** 当前地形透明度 (1 = 不透明) */
     _tileOpacity = 1
+
+    /**
+     * 已被改成半透明的材质集合：按瓦片集（TilesRenderer）归组，移除数据源时可整组丢弃。
+     * WeakMap 不可遍历，恢复不透明时必须靠它全量还原，
+     * 否则被 LOD 隐藏（已从 group 摘除）的瓦片会永久残留半透明状态。
+     */
+    _tileOpacityTargets = new Map()
 
     /**
      * 瓦片缓存内存预算（字节，所有 TilesRenderer 共享的总量）。
@@ -162,6 +170,8 @@ export class TileModelLoader {
             const tr = new TilesRenderer(source.url)
             tr.setCamera(camera)
             tr.setResolutionFromRenderer(camera, this.deps.renderer)
+            // 瓦片精度由渲染档位控制：low 档放大误差、减少首屏瓦片数量
+            tr.errorTarget = getRenderPreset().tileErrorTarget
 
             // 坐标 recenter
             tr.registerPlugin(new ReorientationPlugin({ up: '+z', recenter: true }))
@@ -191,14 +201,14 @@ export class TileModelLoader {
                 })
                 // 首次加载即同步透明度
                 if (this._tileOpacity < 1) {
-                    this._applyTileOpacity(scene)
+                    this._applyTileOpacity(scene, tr)
                 }
             })
 
             // LOD 切换时瓦片显隐变化：重新应用透明度
             tr.addEventListener('tile-visibility-change', ({ scene, visible }) => {
                 if (visible && this._tileOpacity < 1 && scene) {
-                    this._applyTileOpacity(scene)
+                    this._applyTileOpacity(scene, tr)
                 }
             })
 
@@ -225,6 +235,7 @@ export class TileModelLoader {
 
             this.root.add(tr.group)
             tr.group.userData.sourceId = source.id
+            tr.group.userData.displayName = source.name || source.id
             this.tilesRenderers.push(tr)
         }
 
@@ -364,12 +375,17 @@ export class TileModelLoader {
     // ========== 透明度控制 ==========
 
     /**
-     * 将透明度应用到指定场景的所有 mesh（内部方法）。
+     * 将当前透明度应用到指定场景的所有 mesh（仅在透明度 < 1 时调用）。
      * @param {THREE.Object3D} root
+     * @param {TilesRenderer} renderer - 所属瓦片集，用于按数据源归组，移除时可整组清理
      */
-    _applyTileOpacity(root) {
+    _applyTileOpacity(root, renderer) {
         const opacity = this._tileOpacity
-        const transparent = opacity < 1
+        let targets = this._tileOpacityTargets.get(renderer)
+        if (!targets) {
+            targets = new Set()
+            this._tileOpacityTargets.set(renderer, targets)
+        }
         root.traverse((obj) => {
             if (obj.isMesh && obj.material) {
                 const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
@@ -382,16 +398,12 @@ export class TileModelLoader {
                             depthWrite: m.depthWrite,
                         })
                     }
-                    if (transparent) {
-                        m.transparent = true
-                        m.opacity = opacity
-                        m.depthWrite = false
-                    } else {
-                        const o = _tileMaterialOriginals.get(m)
-                        m.transparent = o.transparent
-                        m.opacity = o.opacity
-                        m.depthWrite = o.depthWrite
-                    }
+                    targets.add(m)
+                    m.transparent = true
+                    m.opacity = opacity
+                    // 保留深度写入：地形自身前后坡、瓦片裙边在屏幕空间重叠时，
+                    // 若关闭深度写入会逐层叠加 alpha，导致深浅随地貌/瓦片变化
+                    m.depthWrite = true
                     m.needsUpdate = true
                 }
             }
@@ -399,14 +411,50 @@ export class TileModelLoader {
     }
 
     /**
+     * 全量还原所有被改过透明度的材质（内部方法）。
+     * 不依赖场景遍历，被 LOD 隐藏、暂时不在 group 里的瓦片也能正确恢复。
+     */
+    _restoreTileOpacity() {
+        for (const targets of this._tileOpacityTargets.values()) {
+            for (const m of targets) {
+                const o = _tileMaterialOriginals.get(m)
+                if (!o) continue
+                m.transparent = o.transparent
+                m.opacity = o.opacity
+                m.depthWrite = o.depthWrite
+                m.needsUpdate = true
+                // 还原后删除快照，下次改透明度时重新捕获当前（已还原）的值
+                _tileMaterialOriginals.delete(m)
+            }
+        }
+        this._tileOpacityTargets.clear()
+    }
+
+    /**
+     * 获取当前地形瓦片透明度（1 = 不透明）。
+     * @returns {number}
+     */
+    getTilesOpacity() {
+        return this._tileOpacity
+    }
+
+    /**
      * 设置所有地形瓦片的透明度。
-     * LOD 切换时新显示的瓦片会自动同步（通过 tile-visibility-change 事件）。
+     * 透明度 < 1 时对当前可见瓦片生效，LOD 新显示的瓦片通过 tile-visibility-change 事件同步；
+     * 恢复 1 时按材质集合全量还原，不依赖场景遍历。
      * @param {number} opacity - 0~1，1 为完全不透明，0 为完全透明
      */
     setTilesOpacity(opacity) {
         this._tileOpacity = opacity
+        // 恢复不透明必须走材质集合全量还原：
+        // 被 LOD 隐藏的瓦片已从 group 摘除，遍历 group 碰不到它们，
+        // 那些材质会永久残留上次的半透明值，重新显示时出现深浅不一的残影
+        if (opacity >= 1) {
+            this._restoreTileOpacity()
+            return
+        }
         for (const tr of this.tilesRenderers) {
-            this._applyTileOpacity(tr.group)
+            this._applyTileOpacity(tr.group, tr)
         }
     }
 
@@ -423,6 +471,8 @@ export class TileModelLoader {
         this.tilesRenderers = []
         this.tilesetSource = null
         this.ready = false
+        // 材质已随渲染器释放，清掉强引用集合避免泄漏
+        this._tileOpacityTargets.clear()
     }
 
     /**
@@ -441,7 +491,24 @@ export class TileModelLoader {
         this.root.remove(tr.group)
         tr.dispose()
         this.tilesRenderers.splice(idx, 1)
+        // 材质已随 dispose 释放，丢弃该数据源的透明度目标，避免集合长期持有已释放材质
+        this._dropOpacityTargets(tr)
+        // 删掉最后一个数据源后地形已不存在，复位就绪标记与首个数据源记录
+        if (this.tilesRenderers.length === 0) {
+            this.ready = false
+            this.tilesetSource = null
+        }
+        // 预算按剩余数据源重新均分，否则剩余渲染器仍沿用删除前的份额
+        this._applyMemoryBudgetToAll()
         return true
+    }
+
+    /** 丢弃某个瓦片集的透明度目标集合（材质已释放，无需再还原） */
+    _dropOpacityTargets(renderer) {
+        const targets = this._tileOpacityTargets.get(renderer)
+        if (!targets) return
+        for (const m of targets) _tileMaterialOriginals.delete(m)
+        this._tileOpacityTargets.delete(renderer)
     }
 
     /** 释放全部资源（含 KTX2 解码器） */

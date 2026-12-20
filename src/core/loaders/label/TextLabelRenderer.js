@@ -1,17 +1,18 @@
 import * as THREE from 'three'
 import { CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js'
-import { lonLatHeightToEcef } from '../../../utils/geo-coordinate'
+import { resolveLabelPosition } from '../../../utils/geo-coordinate'
 
 /**
  * 文本标签渲染器（CSS2DObject / DOM）。
  *
  * 与 3D 标签（LabelRenderer）并列的独立职责：
  * - 3D 标签负责 GLB 图标、圆环、涟漪、实例化、动画与拾取；
- * - 文本标签只负责经纬度 → 场景定位，以及 DOM 面板的渲染、激活与飞行。
+ * - 文本标签只负责场景定位（x/y/z 优先，缺失时经纬度 → 场景），以及 DOM 面板的渲染、激活与飞行。
  *
  * 两者只通过回调联系：
  * - onBeforeActivate：点击文本标签前清理 3D 标签高亮；
- * - onClick：把点击信息交给上层（deps.onLabelClick）。
+ * - onClick：把单击信息交给上层（deps.onLabelClick）；
+ * - onDblClick：把双击信息交给上层（deps.onLabelDblClick）。
  */
 export class TextLabelRenderer {
     /** @type {Map<string|number, CSS2DObject>} 文本标签，按 id 管理 */
@@ -25,13 +26,15 @@ export class TextLabelRenderer {
      * @param {THREE.Scene} [options.scene] - 场景
      * @param {function(): THREE.Matrix4|undefined} [options.getEcefToSceneTransform] - ECEF → 场景变换
      * @param {function(Object): void} [options.onBeforeActivate] - 激活前回调（用于清 3D 高亮）
-     * @param {function(Object): void} [options.onClick] - 点击回调，参数为统一 info 对象
+     * @param {function(Object): void} [options.onClick] - 单击回调，参数为统一 info 对象
+     * @param {function(Object): void} [options.onDblClick] - 双击回调，参数为统一 info 对象
      */
-    constructor({ scene, getEcefToSceneTransform, onBeforeActivate, onClick } = {}) {
+    constructor({ scene, getEcefToSceneTransform, onBeforeActivate, onClick, onDblClick } = {}) {
         this.scene = scene
         this.getEcefToSceneTransform = getEcefToSceneTransform
         this.onBeforeActivate = onBeforeActivate
         this.onClick = onClick
+        this.onDblClick = onDblClick
     }
 
     /**
@@ -41,13 +44,18 @@ export class TextLabelRenderer {
      * @param {Array} config.list - 标签列表
      */
     render(config) {
-        const ecefToScene = this.getEcefToSceneTransform?.()
-        if (!ecefToScene) {
-            return
-        }
+        // 场景坐标 x/y/z 条目不依赖该变换；经纬度条目在缺少变换时逐条跳过
+        const ecefToScene = this.getEcefToSceneTransform?.() ?? null
         const globalStyle = config.style || {}
 
         for (const item of config.list) {
+            // 坐标解析：场景坐标 x/y/z 优先，缺失时经纬度 → ECEF → 场景
+            const position = resolveLabelPosition(item, ecefToScene)
+            if (!position) {
+                console.warn(`[TextLabelRenderer] ECEF → 场景变换不可用，且条目 ${item.id} 未提供 x/y/z，已跳过。`)
+                continue
+            }
+
             // 移除同 id 旧标签
             if (this.labels.has(item.id)) {
                 this.remove([item.id])
@@ -65,23 +73,33 @@ export class TextLabelRenderer {
             Object.assign(inner.style, style)
             el.appendChild(inner)
 
-            // 坐标转换：经纬度 → ECEF → 场景
-            const ecef = lonLatHeightToEcef(item.longitude, item.latitude, item.altitude ?? 0)
-            ecef.applyMatrix4(ecefToScene)
-
             const label = new CSS2DObject(el)
             label.center.set(0, 1)
-            label.position.copy(ecef)
+            label.position.copy(position)
             label.userData.labelId = item.id
             label.userData.labelData = { ...item }
             label.userData.labelMaxDistance = item.labelMaxDistance ?? 0
 
-            // 点击事件：先清理 3D 高亮，再激活当前标签并上报
+            // 单击事件：先清理 3D 高亮，再激活当前标签并上报
             inner.addEventListener('click', (e) => {
-                this.onBeforeActivate?.()
                 e.stopPropagation()
+                // 双击过程中的第二次 click 忽略，避免同一操作上报两次
+                if (e.detail > 1) return
+                this.onBeforeActivate?.()
                 this.setActive(item.id)
                 this.onClick?.({
+                    type: 'text-label',
+                    id: item.id,
+                    name: item.name ?? item.text ?? '',
+                    position: label.position.clone(),
+                    labelData: item,
+                })
+            })
+
+            // 双击事件：只上报，不改变激活状态（首次 click 已完成激活）
+            inner.addEventListener('dblclick', (e) => {
+                e.stopPropagation()
+                this.onDblClick?.({
                     type: 'text-label',
                     id: item.id,
                     name: item.name ?? item.text ?? '',
