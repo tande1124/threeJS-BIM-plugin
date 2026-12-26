@@ -128,19 +128,6 @@
             <el-form-item v-if="hasModels" label="BIM">
               <el-slider v-model="displayForm.modelOpacity" style="margin: 0 10px; width: 40%;" :min="0" :max="100" :step="1" @input="handleModelOpacity" />
             </el-form-item>
-
-            <div class="cal-section">遮挡白边</div>
-            <el-form-item label="启用">
-              <div style="display: flex; align-items: center; gap: 6px;">
-                <el-switch v-model="displayForm.occludedSilhouette" :disabled="displayForm.dualPass"
-                  @change="handleOccludedSilhouette" />
-                <span v-if="displayForm.dualPass" class="form-hint">双透视模式下 BIM 本就叠加在地形上，无需白边</span>
-              </div>
-            </el-form-item>
-            <div v-if="displayForm.occludedSilhouette && !displayForm.dualPass" class="form-hint"
-              style="margin: -2px 0 6px 80px;">
-              BIM 实体正常显示；被地形挡住的部分以外廓细白线显示
-            </div>
           </el-form>
 
           <el-form size="small" label-width="80px" @submit.prevent>
@@ -176,8 +163,8 @@
 <script>
 import { Close } from '@element-plus/icons-vue'
 import { bimControls } from '../exports/bimControls'
-import CalibrationPanel from './CalibrationPanel.vue'
 import sceneConfig from '../config/scene-config'
+import CalibrationPanel from './CalibrationPanel.vue'
 
 // 默认环境配置
 const DEFAULT_FORM = {
@@ -200,8 +187,6 @@ const DEFAULT_DISPLAY = {
   outlineColor: '#ffffff',
   outlineThreshold: 35,
   outlineOpacity: 50,
-  // 遮挡白边：BIM 实体正常显示，被地形遮挡的部分以外廓细白线显示
-  occludedSilhouette: false,
 }
 
 function deepClone(obj) {
@@ -259,11 +244,7 @@ export default {
       this.has3dTiles = !!(ctrl?.tileModelLoader?.tilesRenderers?.length)
       this.hasModels = !!(ctrl?.getGltfModelLoader?.()?.root?.children?.length)
 
-      // 同步 viewer 当前的遮挡白边状态
-      this.displayForm.occludedSilhouette =
-        bimControls.getOccludedSilhouette?.() ?? this.displayForm.occludedSilhouette
-
-      // 加载环境配置（优先 viewer 当前值，其次本地 scene-config）
+      // 加载环境配置（优先 viewer 当前值，其次 BizConfig）
       const src = bimControls.getEnvConfig?.() ?? sceneConfig?.envConfig
       if (src) {
         this.envForm = deepMerge(DEFAULT_FORM, deepClone(src))
@@ -312,11 +293,6 @@ export default {
     /** 模型透明度（材质自带透明度的构件不受影响） */
     handleModelOpacity(val) {
       bimControls.setModelsOpacity?.(val / 100)
-    },
-
-    /** 遮挡白边开关 */
-    handleOccludedSilhouette(val) {
-      bimControls.setOccludedSilhouette?.(val)
     },
 
     /** 全局描边 */
@@ -386,7 +362,6 @@ export default {
         if (this._originalDisplay.modelOpacity !== undefined) {
           bimControls.setModelsOpacity?.(this._originalDisplay.modelOpacity / 100)
         }
-        bimControls.setOccludedSilhouette?.(this._originalDisplay.occludedSilhouette ?? false)
         bimControls.setGlobalOutline?.(this._originalDisplay.globalOutline ?? false)
         if (this._originalDisplay.globalOutline) {
           bimControls.refreshOutline?.({
@@ -434,6 +409,7 @@ export default {
         bimControls.toggleLightHelper?.(false)
       }
       this.visible = false
+      bimControls.setOccludedSilhouette?.(false)
       this._bimViewer = null
       this.originalForm = null
       this.$emit('close')

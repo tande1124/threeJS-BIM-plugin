@@ -775,7 +775,7 @@ const glbs = bimControls.getModelsInfoByType('glb')
 
 ### `setTilesOpacity(opacity, viewerId?)`
 
-设置所有地形瓦片的透明度。半透明时保留 `depthWrite`（关闭会导致瓦片裙边/前后坡逐层叠加 alpha，出现深浅斑块），新加载的瓦片也会自动同步当前透明度设置。
+设置所有地形瓦片的透明度。半透明时自动关闭 `depthWrite` 以避免渲染异常，新加载的瓦片也会自动同步当前透明度设置。
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
@@ -788,47 +788,6 @@ bimControls.setTilesOpacity(0.5)
 
 // 恢复不透明
 bimControls.setTilesOpacity(1)
-```
-
----
-
-### `setOccludedSilhouette(enabled, viewerId?)`
-
-开启/关闭「遮挡白边」：BIM 实体照常渲染，地形保持不透明；只有**被地形挡住的部分**，其外廓以细白线叠加显示，用于看清被地形掩埋的模型范围。
-
-实现基于 OutlinePass 的可见/隐藏边双色机制：非选中对象（地形）先写入描边专用深度缓冲，BIM 掩码按深度比较区分可见/被遮挡像素；可见边颜色设为黑色（叠加后不可见），隐藏边颜色设为白色并临时收紧线宽/强度，因此屏幕上只会出现被地形遮挡的 BIM 外廓白线。
-
-> 白边只标注“被地形遮挡”的部分，BIM 自身的内部遮挡不会产生白线。
-> 渲染完成后会立即还原 OutlinePass 的颜色与线宽参数，不影响选中部件描边。
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `enabled` | `boolean` | 是否开启 |
-| `viewerId` | `string` | 可选，查看器 ID |
-
-```js
-// 开启遮挡白边
-bimControls.setOccludedSilhouette(true)
-
-// 关闭
-bimControls.setOccludedSilhouette(false)
-```
-
----
-
-### `getOccludedSilhouette(viewerId?)`
-
-获取遮挡白边是否已开启。
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `viewerId` | `string` | 可选，查看器 ID |
-| **返回** | `boolean` | 是否开启 |
-
-```js
-if (!bimControls.getOccludedSilhouette()) {
-  bimControls.setOccludedSilhouette(true)
-}
 ```
 
 ---
@@ -991,22 +950,46 @@ bimControls.flyToLabel(1, 2000)
 
 ### `setGltfGeoOrigin(newGeoInfo, viewerId?)`
 
-动态更新所有 GLB 模型的场景偏移配置（无需重新加载模型）。
+动态更新 GLB 模型的配准配置（无需重新加载模型）。
+
+支持两种入参：
+
+- **多模型配置**（`base` + 每模型增量/独立条目）：按模型 `sourceId` 解析各自的绝对参数后分别应用；
+- **扁平参数**（`centralMeridianDeg` + `offsetX/Y/Z` + `headingDeg`）：整体视为 `base`，所有模型共用同一套参数（兼容旧配置）。
 
 配准参数是完整的绝对定位参数，直接应用配准矩阵：模型位置与朝向完全由
 `centralMeridianDeg`、`offsetX`、`offsetY`、`offsetZ`、`headingDeg` 五个值决定，
-与模型当前状态无关（先复位位姿再套矩阵），重复调用幂等。
-首次定位、运行时更新、重开场景后回填走的是同一套逻辑，
-因此「拖拽把模型对到地形上 → 读出这 5 个参数保存 → 下次直接回填」可精确复现。
+与模型当前状态无关（先复位位姿再套矩阵），重复调用幂等。仅影响 GLB 模型，3D Tiles 不受影响。
 
-所有模型共享同一套地理配准参数，只计算一次矩阵，毫秒级完成。仅影响 GLB 模型，3D Tiles 不受影响。
+**多模型配置结构（geoInfoConfig）：**
+
+```json
+{
+  "centralMeridianDeg": 114,
+  "base": { "offsetX": 512345.678, "offsetY": 3245678.901, "offsetZ": 23.45, "headingDeg": 12.5 },
+  "models": {
+    "bim-tunnel": { "dOffsetX": -12.345, "dOffsetY": 4.567, "dOffsetZ": 0.2, "dHeadingDeg": 1.5 },
+    "bim-bridge": {
+      "mode": "absolute",
+      "centralMeridianDeg": 117,
+      "offsetX": 512878.2, "offsetY": 3246011.7, "offsetZ": 31.0, "headingDeg": -8.0
+    }
+  }
+}
+```
+
+- 没有 `models` 条目的模型直接继承 `base`（同源模型完全共用一套参数）；
+- 有 `dOffset*` / `dHeadingDeg` 的条目存相对 `base` 的增量；
+- `mode: "absolute"` 存独立绝对参数，用于中央经线不同的特殊模型；
+- 中央经线全局共用一份，仅 `absolute` 条目可自带；
+- 旧版扁平对象自动迁移为 `base`，`models` 为空。
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `newGeoInfo` | `Object` | 新的地理配准参数 |
+| `newGeoInfo` | `Object` | 多模型配准配置或扁平绝对参数 |
 | **返回** | `Promise<boolean>` | 是否成功更新 |
 
-**newGeoInfo 字段说明：**
+**v1 扁平字段说明（等价于仅设置 base）：**
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
@@ -1020,13 +1003,22 @@ bimControls.flyToLabel(1, 2000)
 > 与配准面板反算出的 `headingDeg` 同号，可直接回填。
 
 ```js
-// 设置/更新模型地理位置（异步等待地形就绪）
+// 所有模型共用一套参数（扁平写法仍兼容）
 await bimControls.setGltfGeoOrigin({
     centralMeridianDeg: 99,
     offsetX: 436200,
     offsetY: 3282400,
     offsetZ: 2000,
     headingDeg: 25.957,
+})
+
+// 多模型：base + 每模型增量
+await bimControls.setGltfGeoOrigin({
+    centralMeridianDeg: 99,
+    base: { offsetX: 436200, offsetY: 3282400, offsetZ: 2000, headingDeg: 25.957 },
+    models: {
+        'tunnel-01': { dOffsetX: -12.3, dOffsetY: 4.5, dOffsetZ: 0.2, dHeadingDeg: 1.5 },
+    },
 })
 ```
 
@@ -1040,14 +1032,51 @@ await bimControls.setGltfGeoOrigin({
 
 ---
 
-### `getGltfGeoOrigin(viewerId?)`
+### `setModelGeoOrigin(sourceId, geoInfo, viewerId?)`
 
-从模型**当前世界位姿**反算配准参数（不是读缓存），返回结构同 `setGltfGeoOrigin` 的入参，
+只更新指定模型的配准参数：把该模型写入配置的 `models[sourceId]`
+（与 base 一致时自动删除条目改为继承基准，中央经线不同则存 `absolute`），
+并只重新定位该模型，其他模型不受影响。
+
+```js
+await bimControls.setModelGeoOrigin('tunnel-01', {
+    centralMeridianDeg: 99,
+    offsetX: 436187.7,
+    offsetY: 3282404.5,
+    offsetZ: 2000.2,
+    headingDeg: 27.457,
+})
+```
+
+---
+
+### `getGeoConfig(viewerId?)`
+
+获取当前 viewer 的配准配置副本（含 `base` 与 `models`）。
+
+```js
+const config = bimControls.getGeoConfig()
+```
+
+---
+
+### `clearGeoConfig(viewerId?)`
+
+清空指定 viewer（或全部）的配准配置缓存，并重置 `window._geoInfoConfig`。
+切换场景时由 `loadSceneByCode` 自动调用，避免沿用上一个场景的坐标。
+
+---
+
+### `getGltfGeoOrigin(viewerId?)` / `getModelGeoOrigin(sourceId, viewerId?)`
+
+从模型**当前世界位姿**反算配准参数（不是读缓存），返回结构同 v1 扁平参数，
 另附 `longitude/latitude/scenePosition`。用于核对「保存的值」和「实际落点」是否一致。
 
 ```js
 const actual = bimControls.getGltfGeoOrigin()
 console.log(actual) // { centralMeridianDeg, offsetX, offsetY, offsetZ, headingDeg, longitude, latitude, ... }
+
+const tunnelGeo = bimControls.getModelGeoOrigin('tunnel-01')
 ```
 
 ---

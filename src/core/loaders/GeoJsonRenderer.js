@@ -164,6 +164,11 @@ export class GeoJsonRenderer {
 		layer.group.visible = !!visible
 	}
 
+	/** 视口尺寸变化时同步 Line2 线宽分辨率 */
+	resize() {
+		this._updateLineResolutions()
+	}
+
 	/** 移除所有图层 */
 	clear() {
 		for (const [id] of this._layers) this.removeLayer(id)

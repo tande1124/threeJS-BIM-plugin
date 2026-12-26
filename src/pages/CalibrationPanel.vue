@@ -1,11 +1,44 @@
 <!-- BIM 位置配准面板（嵌入 EnvConfigPanel「地图配准」tab 使用：参数输入 / 拖拽 / 微调） -->
 <template>
-  <div  class="calibration-panel">
+  <div class="calibration-panel">
     <div class="panel-body">
+      <!-- 配准对象（仅多模型显示） -->
+      <div v-if="isMultiModel" class="cal-target-row">
+        <span class="cal-target-label">配准对象</span>
+        <el-select v-model="selectedModelId" size="small" class="cal-target-select" :teleported="false"
+          :disabled="!modelList.length" @change="handleModelChange">
+          <el-option v-for="m in modelList" :key="m.sourceId" :label="m.name" :value="m.sourceId">
+            <div class="cal-option-row">
+              <span class="cal-option-name">{{ m.name }}</span>
+              <span class="cal-option-id">{{ m.sourceId }}</span>
+            </div>
+          </el-option>
+        </el-select>
+        <span v-if="modelList.length" class="cal-state-tag" :class="'is-' + selectedState">
+          {{ selectedStateLabel }}
+        </span>
+        <el-button link type="primary" size="small" :disabled="!selectedModelId"
+          @click="flyToModel(selectedModelId)">定位</el-button>
+      </div>
+      <div v-if="!modelList.length" class="cal-empty">未加载 BIM 模型</div>
+
       <el-form :model="manualGeo" label-width="80px" size="small" @submit.prevent>
+        <!-- 作用范围（仅多模型显示） -->
+        <div v-if="isMultiModel" class="cal-mode-row">
+          <span class="cal-mode-label">作用范围</span>
+          <div class="cal-segment">
+            <button type="button" class="cal-seg-btn" :class="{ active: scope === 'model' }"
+              :disabled="!selectedModelId" @click="setScope('model')">当前模型</button>
+            <button type="button" class="cal-seg-btn" :class="{ active: scope === 'base' }"
+              @click="setScope('base')">基准</button>
+          </div>
+          <span v-if="scope === 'base'" class="cal-mode-tip">所有继承基准的模型一起生效</span>
+        </div>
+
         <div class="cal-form-grid">
           <el-form-item label="中央经线">
             <el-input-number v-model="manualGeo.centralMeridianDeg" :step="1" :precision="0"
+              :disabled="isMultiModel && scope === 'model'"
               controls-position="right" style="width: 130px" />
             <span class="cal-unit">°</span>
           </el-form-item>
@@ -30,14 +63,29 @@
             <span class="cal-unit">°</span>
           </el-form-item>
         </div>
-        <div class="cal-actions" style="justify-content: flex-end;">
+        <!-- 相对基准增量（只读反馈，多模型且有偏差时显示） -->
+        <div v-if="isMultiModel && scope === 'model' && hasDelta" class="cal-delta-row">
+          <span class="cal-delta-label">相对基准</span>
+          <span class="cal-delta-item">ΔX {{ formatDelta(deltaFromBase.offsetX) }} m</span>
+          <span class="cal-delta-item">ΔY {{ formatDelta(deltaFromBase.offsetY) }} m</span>
+          <span class="cal-delta-item">ΔZ {{ formatDelta(deltaFromBase.offsetZ) }} m</span>
+          <span class="cal-delta-item">Δθ {{ formatDelta(deltaFromBase.headingDeg, 3) }}°</span>
+        </div>
+
+        <div class="cal-actions">
           <el-button type="primary" size="small" plain @click="applyManualGeo">应用</el-button>
+          <template v-if="isMultiModel">
+            <el-button link type="primary" size="small" :disabled="!selectedModelId || scope === 'base'"
+              @click="setCurrentAsBase">设为基准</el-button>
+            <el-button link type="primary" size="small" :disabled="!selectedModelId || selectedState === 'inherit'"
+              @click="resetToInherit">恢复继承</el-button>
+          </template>
         </div>
         <el-form-item label="控制柄">
           <el-checkbox :model-value="dragging" @change="toggleDrag" />
         </el-form-item>
         <div v-if="dragging" class="cal-hint">
-          提示：拖动箭头平移模型，拖动 Y 轴旋转环绕竖直轴转动模型；松开后偏移量与方向角自动同步。点击模型任意位置可移动控制柄
+          拖动箭头平移、Y 轴旋转；松开自动同步偏移与方向角，点击模型可移动控制柄
         </div>
         <div v-if="dragging && !geoBasisAvailable" class="cal-warning">
           提示：未获取到地理参考（未加载 3D Tiles 地形），拖拽/旋转只会移动模型，上方的参数无法换算。
@@ -66,6 +114,7 @@
             </div>
           </div>
         </div>
+
       </el-form>
     </div>
   </div>
@@ -81,6 +130,16 @@ import {
   gaussKrugerInverse,
   createGeoReferenceMatrix,
 } from '../utils/geo-coordinate'
+import {
+  normalizeGeo,
+  normalizeGeoConfig,
+  resolveModelGeo,
+  upsertModelGeo,
+  removeModelGeo,
+  setGeoBase,
+  rebaseToModel,
+  cloneGeoConfig,
+} from '../utils/geo-calibration'
 
 function emptyManualGeo() {
   return {
@@ -112,7 +171,54 @@ export default {
       stepSize: 1.0,
       manualGeo: emptyManualGeo(),
       geoBasisAvailable: false,
+      // 多模型配准 UI 状态
+      selectedModelId: '',
+      scope: 'model',
+      baseGeo: null,
+      geoConfig: null,
+      modelList: [],
     }
+  },
+  computed: {
+    /** 是否多模型场景（单模型时隐藏多模型相关 UI） */
+    isMultiModel() {
+      return this.modelList.length > 1
+    },
+    selectedModelItem() {
+      return this.modelList.find((m) => m.sourceId === this.selectedModelId) || null
+    },
+    selectedState() {
+      return this.selectedModelItem?.state || 'inherit'
+    },
+    selectedStateLabel() {
+      return this._stateLabel(this.selectedState)
+    },
+    deltaFromBase() {
+      const base = this.baseGeo
+      const g = this.manualGeo
+      if (!isFiniteGeo(base) || !isFiniteGeo(g)) return null
+      return {
+        offsetX: Number(g.offsetX) - Number(base.offsetX),
+        offsetY: Number(g.offsetY) - Number(base.offsetY),
+        offsetZ: Number(g.offsetZ) - Number(base.offsetZ),
+        headingDeg: (Number(g.headingDeg) || 0) - (Number(base.headingDeg) || 0),
+      }
+    },
+    /** 相对基准是否有可见偏差（全 0 时隐藏 Δ 行） */
+    hasDelta() {
+      const d = this.deltaFromBase
+      if (!d) return false
+      return Math.abs(d.offsetX) > 0.01
+        || Math.abs(d.offsetY) > 0.01
+        || Math.abs(d.offsetZ) > 0.01
+        || Math.abs(d.headingDeg) > 1e-3
+    },
+  },
+  watch: {
+    // 仅勾选「控制柄」时开启遮挡白边（地形遮挡的 BIM 部分显示白色轮廓线）
+    dragging(val) {
+      bimControls.setOccludedSilhouette?.(!!val)
+    },
   },
   created() {
     this._ctrl = null
@@ -122,6 +228,7 @@ export default {
     this._gizmoCtrl = null
     this._snapshot = null
     this._applyPromise = null
+    this._geoConfigSnapshot = null
   },
   beforeUnmount() {
     try { this._disableDragMode() } catch (e) { /* ignore */ }
@@ -140,10 +247,13 @@ export default {
      */
     show(viewer, initialGeo) {
       this._ctrl = viewer?.controller || null
+      this._viewerId = viewer?.viewerId
       this._applyPromise = null
+      this._geoConfigTouched = false
       this.dragging = false
       this.currentGeoOrigin = null
       this.manualGeo = emptyManualGeo()
+      this.scope = 'model'
 
       try { this._disableDragMode() } catch (e) { /* ignore */ }
       if (this._gizmoCtrl && this._gizmoCtrl !== this._ctrl) {
@@ -151,20 +261,43 @@ export default {
       }
 
       this._captureSnapshot()
+      this.geoConfig = this._loadGeoConfig(initialGeo)
+      this._syncBaseFromConfig()
+      this._refreshModelList()
       const resolved = this._resolveInitialGeo(initialGeo)
       this.currentGeoOrigin = resolved ? { ...resolved } : null
       this.geoBasisAvailable = !!resolved
       this._syncManualFromGeo(this.currentGeoOrigin)
+      this._geoConfigSnapshot = cloneGeoConfig(this.geoConfig)
       this.visible = true
     },
 
-    /** 强制关闭（父组件关闭参数面板时调用）：退出拖拽并还原模型位姿 */
+    /** 强制关闭（父组件关闭参数面板时调用）：退出拖拽并还原模型位姿与配准配置 */
     forceClose() {
       try { this._disableDragMode() } catch (e) { /* ignore */ }
       const wasDragging = this.dragging
       this.dragging = false
       if (wasDragging) this.$emit('dragging-changed', false)
-      this._restoreSnapshot().catch(() => {})
+      const snapshotConfig = cloneGeoConfig(this._geoConfigSnapshot)
+      this._geoConfigSnapshot = null
+      const touched = this._geoConfigTouched
+      this._restoreSnapshot()
+        .then(() => {
+          if (snapshotConfig) {
+            this.geoConfig = snapshotConfig
+            this._syncBaseFromConfig()
+            this._refreshModelList()
+            // 同步还原配置缓存（矩阵与已还原的位姿一致）
+            this._applyConfig().catch(() => {})
+          } else if (touched) {
+            // 打开时没有配准配置，取消时清掉本次会话写入的缓存
+            this.geoConfig = null
+            this.baseGeo = null
+            this._refreshModelList()
+            bimControls.clearGeoConfig?.(this._viewerId)
+          }
+        })
+        .catch(() => {})
     },
 
     /** 接受当前配准结果（父组件保存成功后调用）：退出拖拽并放弃快照还原 */
@@ -174,6 +307,7 @@ export default {
       this.dragging = false
       if (wasDragging) this.$emit('dragging-changed', false)
       this._snapshot = null
+      this._geoConfigSnapshot = null
     },
 
     /** 停止拖拽（切换 tab 时调用），并把最新配准参数同步给父组件 */
@@ -183,6 +317,262 @@ export default {
         this.dragging = false
         this.$emit('dragging-changed', false)
         this._syncToParent()
+      }
+    },
+
+    // ====== 多模型配准 UI ======
+
+    /** 读取场景中全部已加载的 GLB 模型 */
+    _getAllModels() {
+      return this._ctrl?.gltfModelLoader?.root?.children ?? []
+    },
+
+    /** 当前选中的模型对象 */
+    _getSelectedModel() {
+      const models = this._getAllModels()
+      if (!models.length) return null
+      const found = models.find((m, i) => this._modelSourceId(m, i) === this.selectedModelId)
+      return found || models[0]
+    },
+
+    /** 当前操作是否作用在“基准/全部模型”上（单模型场景等同于基准） */
+    _isBaseTarget() {
+      return !this.isMultiModel || this.scope === 'base'
+    },
+
+    /** 本次配准操作作用的模型集合 */
+    _getTargetModels() {
+      if (this._isBaseTarget()) return this._getAllModels()
+      const model = this._getSelectedModel()
+      return model ? [model] : []
+    },
+
+    /** 反算/校验参数时参照的模型（基准范围取第一个模型） */
+    _getReconcileModel() {
+      if (this._isBaseTarget()) return this._getAllModels()[0] || null
+      return this._getSelectedModel()
+    },
+
+    /** 是否可以从模型位姿反算配准参数（多模型基准范围没有对应模型，跳过反算） */
+    _shouldReconcileFromModel() {
+      return !this.isMultiModel || this.scope !== 'base'
+    },
+
+    _modelSourceId(model, index = 0) {
+      return model?.userData?.sourceId || model?.name || `model-${index}`
+    },
+
+    _modelDisplayName(model, sourceId) {
+      return model?.userData?.displayName || model?.name || sourceId
+    },
+
+    _stateLabel(state) {
+      return { inherit: '继承基准', delta: '增量', absolute: '独立' }[state] || '继承基准'
+    },
+
+    /** 刷新模型清单与每个模型的参数状态（基于 geoConfig 条目） */
+    _refreshModelList() {
+      const models = this._getAllModels()
+      const list = []
+      models.forEach((model, index) => {
+        const sourceId = this._modelSourceId(model, index)
+        const name = this._modelDisplayName(model, sourceId)
+        const entry = this.geoConfig?.models?.[sourceId]
+        let state = 'inherit'
+        let summary = ''
+        if (entry?.mode === 'absolute') {
+          state = 'absolute'
+          summary = `中央经线 ${Number(entry.centralMeridianDeg)}°`
+        } else if (entry) {
+          state = 'delta'
+          summary = `Δ${this.formatDelta(entry.dOffsetX)}, ${this.formatDelta(entry.dOffsetY)}, ${this.formatDelta(entry.dOffsetZ)} m · ${this.formatDelta(entry.dHeadingDeg, 3)}°`
+        } else if (!this.geoConfig && isFiniteGeo(model.userData?.geoOrigin) && isFiniteGeo(this.baseGeo)) {
+          // 配置不可用时的兜底：按模型 geoOrigin 与基准比较
+          const geo = model.userData.geoOrigin
+          const cmSame = Math.abs(Number(geo.centralMeridianDeg) - Number(this.baseGeo.centralMeridianDeg)) < 1e-9
+          const dx = Number(geo.offsetX) - Number(this.baseGeo.offsetX)
+          const dy = Number(geo.offsetY) - Number(this.baseGeo.offsetY)
+          const dz = Number(geo.offsetZ) - Number(this.baseGeo.offsetZ)
+          const dh = (Number(geo.headingDeg) || 0) - (Number(this.baseGeo.headingDeg) || 0)
+          if (!cmSame) {
+            state = 'absolute'
+            summary = `中央经线 ${Number(geo.centralMeridianDeg)}°`
+          } else if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01 || Math.abs(dz) > 0.01 || Math.abs(dh) > 1e-3) {
+            state = 'delta'
+            summary = `Δ${this.formatDelta(dx)}, ${this.formatDelta(dy)}, ${this.formatDelta(dz)} m · ${this.formatDelta(dh, 3)}°`
+          }
+        }
+        list.push({ sourceId, name, state, stateLabel: this._stateLabel(state), summary })
+      })
+      this.modelList = list
+      if (!list.some((m) => m.sourceId === this.selectedModelId)) {
+        this.selectedModelId = list[0]?.sourceId || ''
+      }
+      if (list.length <= 1) this.scope = 'model'
+    },
+
+    /** 读取/构建多模型配准配置：优先 viewer 缓存，否则由场景模型反推 */
+    _loadGeoConfig(initialGeo) {
+      const fromStore = normalizeGeoConfig(bimControls.getGeoConfig?.())
+      if (fromStore) return fromStore
+
+      const models = this._getAllModels()
+      const baseCandidate = normalizeGeo(initialGeo) || this._readModelGeoOrigin(null, models[0])
+      if (!baseCandidate) return null
+
+      let cfg = normalizeGeoConfig(baseCandidate)
+      models.forEach((model, index) => {
+        const geo = normalizeGeo(model.userData?.geoOrigin)
+          || this._readModelGeoOrigin(baseCandidate, model)
+        if (!geo) return
+        cfg = upsertModelGeo(cfg, this._modelSourceId(model, index), geo)
+      })
+      return cfg
+    },
+
+    /** 把配置中的基准同步到 baseGeo（供 Δ 行与范围切换使用） */
+    _syncBaseFromConfig() {
+      const cfg = this.geoConfig
+      this.baseGeo = cfg
+        ? {
+          centralMeridianDeg: cfg.centralMeridianDeg,
+          offsetX: cfg.base.offsetX,
+          offsetY: cfg.base.offsetY,
+          offsetZ: cfg.base.offsetZ,
+          headingDeg: cfg.base.headingDeg,
+        }
+        : null
+    },
+
+    /** 当前选中模型的 sourceId（找不到时退回第一个模型） */
+    _selectedSourceId() {
+      if (this.selectedModelId) return this.selectedModelId
+      const model = this._getSelectedModel()
+      if (!model) return null
+      const models = this._getAllModels()
+      const index = models.indexOf(model)
+      return this._modelSourceId(model, index >= 0 ? index : 0)
+    },
+
+    /** 解析当前操作目标的绝对参数（基准范围取 base，模型范围取配置/模型反算） */
+    _resolveSelectedGeo() {
+      if (this._isBaseTarget() && isFiniteGeo(this.baseGeo)) {
+        return normalizeGeo(this.baseGeo)
+      }
+      const sourceId = this._selectedSourceId()
+      const fromConfig = resolveModelGeo(this.geoConfig, sourceId)
+      if (fromConfig) return fromConfig
+      return this._readModelGeoOrigin(this.baseGeo || this.manualGeo, this._getReconcileModel())
+    },
+
+    /** 把当前 geoConfig 应用到 viewer（同步配置缓存并按模型重新定位） */
+    _applyConfig() {
+      if (!this.geoConfig) return Promise.resolve(false)
+      this._geoConfigTouched = true
+      const result = bimControls.setGltfGeoOrigin?.(cloneGeoConfig(this.geoConfig))
+      this._applyPromise = Promise.resolve(result).catch((err) => {
+        console.error('[CalibrationPanel] 应用配准配置失败', err)
+      })
+      return this._applyPromise
+    },
+
+    /** 只重新定位单个模型（模型范围操作，避免整场景重复套矩阵） */
+    _applyModelConfig(sourceId, geo) {
+      if (!sourceId || !isFiniteGeo(geo)) return this._applyConfig()
+      this._geoConfigTouched = true
+      const result = bimControls.setModelGeoOrigin?.(sourceId, geo)
+      this._applyPromise = Promise.resolve(result)
+        .then((ok) => {
+          // 缓存尚未建立等情况：回退全量应用（同时建立缓存）
+          if (ok === false) return this._applyConfig()
+          return true
+        })
+        .catch((err) => {
+          console.error('[CalibrationPanel] 应用模型配准参数失败', err)
+        })
+      return this._applyPromise
+    },
+
+    formatDelta(value, precision = 2) {
+      const num = Number(value)
+      if (!Number.isFinite(num)) return '0'
+      const fixed = num.toFixed(precision)
+      return num > 0 ? `+${fixed}` : fixed
+    },
+
+    /** 切换配准对象：停止拖拽，加载该模型参数到面板 */
+    handleModelChange(sourceId) {
+      if (!sourceId) return
+      if (this.dragging) this.stopDrag()
+      this.selectedModelId = sourceId
+      const geo = this._resolveSelectedGeo()
+      this.currentGeoOrigin = geo ? { ...geo } : null
+      this.geoBasisAvailable = !!geo
+      this._syncManualFromGeo(this.currentGeoOrigin)
+    },
+
+    setScope(scope) {
+      if (!this.isMultiModel || scope === this.scope) return
+      if (this.dragging) this.stopDrag()
+      this.scope = scope
+      if (scope === 'base' && isFiniteGeo(this.baseGeo)) {
+        this.currentGeoOrigin = { ...this.baseGeo }
+        this._syncManualFromGeo(this.currentGeoOrigin)
+      } else if (scope === 'model') {
+        const geo = this._resolveSelectedGeo()
+        if (geo) {
+          this.currentGeoOrigin = { ...geo }
+          this._syncManualFromGeo(geo)
+        }
+      }
+    },
+
+    /** 以当前面板参数作为全局基准，同时保持其他模型实际落点不变 */
+    async setCurrentAsBase() {
+      const geo = this._manualGeoToTarget()
+      if (!geo) {
+        console.warn('请填写完整的配准参数')
+        return
+      }
+      const sourceId = this._selectedSourceId()
+      const allIds = this.modelList.map((m) => m.sourceId)
+      this.geoConfig = rebaseToModel(this.geoConfig, sourceId, geo, allIds)
+      this._syncBaseFromConfig()
+      this.currentGeoOrigin = { ...geo }
+      await this._applyConfig()
+      this._refreshModelList()
+      this._syncToParent()
+    },
+
+    /** 当前模型恢复为继承基准 */
+    async resetToInherit() {
+      const base = this.baseGeo
+      if (!isFiniteGeo(base)) return
+      const sourceId = this._selectedSourceId()
+      if (!sourceId) return
+      this.geoConfig = removeModelGeo(this.geoConfig, sourceId)
+      this.currentGeoOrigin = { ...base }
+      this._syncManualFromGeo(this.currentGeoOrigin)
+      await this._applyModelConfig(sourceId, base)
+      this._refreshModelList()
+      this._syncToParent()
+    },
+
+    flyToModel(sourceId) {
+      if (!sourceId) return
+      this._ctrl?.flyToModel?.(sourceId, 900, 'glb')
+    },
+
+    /** 把面板输入转成标准 geo 对象 */
+    _manualGeoToTarget() {
+      const g = this.manualGeo
+      if (!isFiniteGeo(g)) return null
+      return {
+        centralMeridianDeg: Number(g.centralMeridianDeg),
+        offsetX: Number(g.offsetX),
+        offsetY: Number(g.offsetY),
+        offsetZ: Number(g.offsetZ),
+        headingDeg: Number(g.headingDeg) || 0,
       }
     },
 
@@ -212,7 +602,7 @@ export default {
         return
       }
       const ctrl = this._ctrl
-      const models = ctrl?.gltfModelLoader?.root?.children ?? []
+      const models = this._getTargetModels()
       const headingDeg = Number(g.headingDeg) || 0
       const target = {
         centralMeridianDeg: Number(g.centralMeridianDeg),
@@ -244,35 +634,54 @@ export default {
       }
 
       const currentHeadingDeg = Number(this.currentGeoOrigin?.headingDeg) || 0
-      const base = this._reconcileGeoFromModel(currentHeadingDeg) || this.currentGeoOrigin
+      const prevGeo = this.currentGeoOrigin
+      // 基准范围与 base 比较；模型范围与模型当前反算值比较
+      const compareGeo = this._isBaseTarget()
+        ? (isFiniteGeo(this.baseGeo) ? this.baseGeo : prevGeo)
+        : (this._reconcileGeoFromModel(currentHeadingDeg) || prevGeo)
 
-      // 参数与模型当前位置一致时跳过绝对定位
-      const same = isFiniteGeo(base)
-        && Math.abs(target.centralMeridianDeg - Number(base.centralMeridianDeg)) < 1e-9
-        && Math.abs(target.offsetX - Number(base.offsetX)) < 0.01
-        && Math.abs(target.offsetY - Number(base.offsetY)) < 0.01
-        && Math.abs(target.offsetZ - Number(base.offsetZ)) < 0.01
-        && Math.abs(headingDeg - (Number(base.headingDeg) || 0)) < 1e-3
+      // 参数与当前位置一致时跳过绝对定位
+      const same = isFiniteGeo(compareGeo)
+        && Math.abs(target.centralMeridianDeg - Number(compareGeo.centralMeridianDeg)) < 1e-9
+        && Math.abs(target.offsetX - Number(compareGeo.offsetX)) < 0.01
+        && Math.abs(target.offsetY - Number(compareGeo.offsetY)) < 0.01
+        && Math.abs(target.offsetZ - Number(compareGeo.offsetZ)) < 0.01
+        && Math.abs(headingDeg - (Number(compareGeo.headingDeg) || 0)) < 1e-3
       if (same) {
         this.currentGeoOrigin = target
         this._syncToParent()
         return
       }
 
+      // 更新配置：基准范围改 base，模型范围写入该模型的增量/独立条目
+      if (this._isBaseTarget()) {
+        this.geoConfig = setGeoBase(this.geoConfig, target)
+      } else {
+        if (!this.geoConfig) this.geoConfig = normalizeGeoConfig(target)
+        this.geoConfig = upsertModelGeo(this.geoConfig, this._selectedSourceId(), target)
+      }
+      this._syncBaseFromConfig()
+
       if (ctrl?.getEcefToSceneTransform?.()) {
         this.currentGeoOrigin = target
-        this._applyToViewer(target)
+        const sourceId = this._isBaseTarget() ? null : this._selectedSourceId()
+        const applyTask = sourceId
+          ? this._applyModelConfig(sourceId, target)
+          : this._applyConfig()
+        applyTask.then(() => this._refreshModelList())
       } else {
-        if (isFiniteGeo(base)) {
+        // 无地形变换：退化为按参数差值平移目标模型
+        if (isFiniteGeo(prevGeo)) {
           const delta = new THREE.Vector3(
-            target.offsetX - Number(base.offsetX),
-            target.offsetZ - Number(base.offsetZ),
-            -(target.offsetY - Number(base.offsetY)),
+            target.offsetX - Number(prevGeo.offsetX),
+            target.offsetZ - Number(prevGeo.offsetZ),
+            -(target.offsetY - Number(prevGeo.offsetY)),
           )
           for (const model of models) model.position.add(delta)
         }
         this.currentGeoOrigin = target
         for (const model of models) model.userData.geoOrigin = { ...target }
+        this._refreshModelList()
       }
       this._syncToParent()
     },
@@ -285,14 +694,25 @@ export default {
         return
       }
       const headingDeg = Number(this.currentGeoOrigin?.headingDeg) || 0
-      const reconciled = this._reconcileGeoFromModel(headingDeg)
+      const reconciled = this._shouldReconcileFromModel()
+        ? this._reconcileGeoFromModel(headingDeg)
+        : null
       if (reconciled) {
         this.currentGeoOrigin = reconciled
         this._syncManualFromGeo(reconciled)
-        const models = this._ctrl?.gltfModelLoader?.root?.children ?? []
-        for (const model of models) {
-          model.userData.geoOrigin = { ...reconciled }
+        if (this._isBaseTarget()) {
+          this.geoConfig = setGeoBase(this.geoConfig, reconciled)
+        } else {
+          if (!this.geoConfig) this.geoConfig = normalizeGeoConfig(reconciled)
+          this.geoConfig = upsertModelGeo(this.geoConfig, this._selectedSourceId(), reconciled)
         }
+        this._syncBaseFromConfig()
+        if (this._isBaseTarget()) {
+          this._applyConfig()
+        } else {
+          this._applyModelConfig(this._selectedSourceId(), reconciled)
+        }
+        this._refreshModelList()
       }
       this._syncToParent()
     },
@@ -346,12 +766,13 @@ export default {
         }
       }
 
-      const box = new THREE.Box3().setFromObject(modelRoot)
+      const box = new THREE.Box3()
+      for (const model of this._getTargetModels()) box.expandByObject(model)
       if (!box.isEmpty()) {
         this._gizmoProxy.position.copy(box.getCenter(new THREE.Vector3()))
       }
 
-      const geo = this._readModelGeoOrigin(this.currentGeoOrigin || this.manualGeo)
+      const geo = this._resolveSelectedGeo()
       this.geoBasisAvailable = !!geo
       if (geo) {
         this.currentGeoOrigin = { ...geo }
@@ -437,7 +858,7 @@ export default {
       }
 
       const beginDrag = (kind) => {
-        let startGeo = this._readModelGeoOrigin(this.currentGeoOrigin || this.manualGeo)
+        let startGeo = this._resolveSelectedGeo()
         if (!startGeo && isFiniteGeo(this.currentGeoOrigin)) {
           startGeo = { ...this.currentGeoOrigin }
         }
@@ -453,10 +874,12 @@ export default {
           console.warn('[拖拽] 未获取到配准参数，仅移动模型')
         }
 
-        const models = Array.from(modelRoot.children)
+        const models = this._getTargetModels()
         const ecefToScene = ctrl.getEcefToSceneTransform?.()
 
-        const derivedHeading = hasGeo && ecefToScene
+        // 基准范围（多模型）下基准本身没有对应模型，方向角直接沿用 base，不从模型反算
+        const useModelHeading = !(this.isMultiModel && this._isBaseTarget())
+        const derivedHeading = hasGeo && ecefToScene && useModelHeading
           ? this._headingFromModel(models[0], ecefToScene, startGeo)
           : null
         if (derivedHeading != null) {
@@ -469,7 +892,7 @@ export default {
         }
 
         const canBackSolve = hasGeo
-          && !models[0]?.userData?._usedFallbackEcef
+          && models.every((m) => !m.userData?._usedFallbackEcef)
           && !!ecefToScene
         const startOriginScene = canBackSolve
           ? new THREE.Vector3().setFromMatrixPosition(
@@ -486,6 +909,7 @@ export default {
           hasGeo,
           startHeading: Number(startGeo.headingDeg) || 0,
           startOriginScene,
+          models,
           modelStartPositions: new Map(),
           modelStartQuats: new Map(),
         }
@@ -556,15 +980,27 @@ export default {
           this.currentGeoOrigin = { ...this.currentGeoOrigin, headingDeg }
           this.manualGeo.headingDeg = headingDeg
 
-          const reconciled = this._reconcileGeoFromModel(headingDeg)
-          if (reconciled) {
-            this.currentGeoOrigin = reconciled
-            this._syncManualFromGeo(reconciled)
-          } 
-
-          for (const model of modelRoot.children) {
-            model.userData.geoOrigin = { ...this.currentGeoOrigin }
+          if (this._shouldReconcileFromModel()) {
+            const reconciled = this._reconcileGeoFromModel(headingDeg)
+            if (reconciled) {
+              this.currentGeoOrigin = reconciled
+              this._syncManualFromGeo(reconciled)
+            }
           }
+
+          const geo = { ...this.currentGeoOrigin }
+          if (this._isBaseTarget()) {
+            this.geoConfig = setGeoBase(this.geoConfig, geo)
+          } else {
+            if (!this.geoConfig) this.geoConfig = normalizeGeoConfig(geo)
+            this.geoConfig = upsertModelGeo(this.geoConfig, this._selectedSourceId(), geo)
+          }
+          this._syncBaseFromConfig()
+          const sourceId = this._isBaseTarget() ? null : this._selectedSourceId()
+          const applyTask = sourceId
+            ? this._applyModelConfig(sourceId, geo)
+            : this._applyConfig()
+          applyTask.then(() => this._refreshModelList())
           this._syncToParent()
         }
 
@@ -599,13 +1035,12 @@ export default {
       this._gizmoCtrl = null
     },
 
-    _reconcileGeoFromModel(headingDeg) {
+    _reconcileGeoFromModel(headingDeg, model = this._getReconcileModel()) {
       const ctrl = this._ctrl
       const ecefToScene = ctrl?.getEcefToSceneTransform?.()
       if (!ecefToScene) return null
       if (!isFiniteGeo(this.currentGeoOrigin)) return null
 
-      const model = ctrl.gltfModelLoader?.root?.children?.[0]
       if (!model) return null
 
       model.updateMatrixWorld(true)
@@ -686,7 +1121,7 @@ export default {
         return
       }
       const ctrl = this._ctrl
-      const models = ctrl?.gltfModelLoader?.root?.children ?? []
+      const models = this._getTargetModels()
 
       const delta = this._sceneDeltaFromGeoOffsets(ctrl, dx, dy, dz)
       for (const model of models) {
@@ -696,9 +1131,9 @@ export default {
         this._gizmoProxy.position.add(delta)
       }
 
-      const reconciled = this._reconcileGeoFromModel(
-        Number(this.currentGeoOrigin.headingDeg) || 0,
-      )
+      const reconciled = this._shouldReconcileFromModel()
+        ? this._reconcileGeoFromModel(Number(this.currentGeoOrigin.headingDeg) || 0)
+        : null
       const nextGeo = reconciled || {
         ...this.currentGeoOrigin,
         offsetX: Number(this.currentGeoOrigin.offsetX) + dx,
@@ -707,9 +1142,18 @@ export default {
       }
       this.currentGeoOrigin = nextGeo
       this._syncManualFromGeo(nextGeo)
-      for (const model of models) {
-        model.userData.geoOrigin = { ...nextGeo }
+      if (this._isBaseTarget()) {
+        this.geoConfig = setGeoBase(this.geoConfig, nextGeo)
+      } else {
+        if (!this.geoConfig) this.geoConfig = normalizeGeoConfig(nextGeo)
+        this.geoConfig = upsertModelGeo(this.geoConfig, this._selectedSourceId(), nextGeo)
       }
+      this._syncBaseFromConfig()
+      const sourceId = this._isBaseTarget() ? null : this._selectedSourceId()
+      const applyTask = sourceId
+        ? this._applyModelConfig(sourceId, nextGeo)
+        : this._applyConfig()
+      applyTask.then(() => this._refreshModelList())
       this._syncToParent()
     },
 
@@ -737,22 +1181,22 @@ export default {
 
     _syncToParent() {
       if (!isFiniteGeo(this.currentGeoOrigin)) return
-      this.$emit('geo-change', {
+      const payload = {
         centralMeridianDeg: this.currentGeoOrigin.centralMeridianDeg,
         offsetX: this.currentGeoOrigin.offsetX,
         offsetY: this.currentGeoOrigin.offsetY,
         offsetZ: this.currentGeoOrigin.offsetZ,
         headingDeg: this.currentGeoOrigin.headingDeg ?? 0,
-      })
-    },
-
-    _applyToViewer(geo) {
-      const result = bimControls.setGltfGeoOrigin?.({ ...geo })
-      this._applyPromise = Promise.resolve(result)
-        .catch((err) => {
-          console.error('[CalibrationPanel] 应用配准参数失败', err)
-        })
-      return this._applyPromise
+      }
+      const cfg = cloneGeoConfig(this.geoConfig)
+      if (cfg) {
+        // 同时输出 base/models 顶层字段：宿主把事件负载直接作为 geoInfoConfig 保存也能保留每模型条目
+        payload.centralMeridianDeg = cfg.centralMeridianDeg
+        payload.base = cfg.base
+        payload.models = cfg.models
+        payload.geoConfig = cfg
+      }
+      this.$emit('geo-change', payload)
     },
 
     _resolveInitialGeo(initialGeo) {
@@ -776,9 +1220,8 @@ export default {
       return normalized
     },
 
-    _readModelGeoOrigin(fallbackGeo) {
+    _readModelGeoOrigin(fallbackGeo, model = this._getSelectedModel()) {
       const ctrl = this._ctrl
-      const model = ctrl?.gltfModelLoader?.root?.children?.[0]
       if (!model) return null
 
       const cached = model.userData?.geoOrigin
@@ -900,6 +1343,147 @@ export default {
   }
 }
 
+/* ── 配准对象 / 作用范围 / 参数来源 ── */
+.cal-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cal-target-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #606266;
+}
+
+.cal-target-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.cal-option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cal-option-id {
+  font-size: 10px;
+  color: #a8abb2;
+}
+
+.cal-state-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+
+  &.is-inherit {
+    color: #909399;
+    background: #f4f4f5;
+    border-color: #e9e9eb;
+  }
+
+  &.is-delta {
+    color: #e6a23c;
+    background: #fdf6ec;
+    border-color: #f5dab1;
+  }
+
+  &.is-absolute {
+    color: #f56c6c;
+    background: #fef0f0;
+    border-color: #fbc4c4;
+  }
+}
+
+.cal-empty {
+  padding: 2px 0 8px;
+  font-size: 11px;
+  color: #909399;
+}
+
+.cal-mode-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.cal-mode-label {
+  flex-shrink: 0;
+  width: 56px;
+  font-size: 11px;
+  color: #606266;
+}
+
+.cal-segment {
+  display: inline-flex;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.cal-seg-btn {
+  padding: 4px 10px;
+  border: none;
+  background: #fff;
+  color: #606266;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+
+  & + .cal-seg-btn {
+    border-left: 1px solid #dcdfe6;
+  }
+
+  &:hover:not(:disabled) {
+    color: #409eff;
+  }
+
+  &.active {
+    background: #ecf5ff;
+    color: #409eff;
+    font-weight: 500;
+  }
+
+  &:disabled {
+    color: #c0c4cc;
+    cursor: not-allowed;
+  }
+}
+
+.cal-mode-tip {
+  font-size: 10px;
+  color: #909399;
+}
+
+.cal-delta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 2px 0 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  background: #f8f9fb;
+  border: 1px dashed #e4e7ed;
+  border-radius: 4px;
+}
+
+.cal-delta-label {
+  color: #909399;
+}
+
+.cal-delta-item {
+  color: #606266;
+  font-family: Consolas, Monaco, monospace;
+}
+
 .cal-form-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -908,6 +1492,8 @@ export default {
 
 .cal-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
   margin-bottom: 4px;
 }

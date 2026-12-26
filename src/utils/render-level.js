@@ -1,7 +1,7 @@
 /**
  * 渲染性能档位
  *
- * 部署侧只在 biz-config.js 配置一个 renderLevel（high / medium / low），
+ * 通过 URL 查询参数 renderLevel 指定档位（枚举：0=low、1=medium、3=high，缺省为 medium），
  * 其余参数全部由本文件的预设表决定，避免配置项过多导致部署出错。
  *
  * 档位只调整「画质与资源预算」，不关闭任何功能：
@@ -11,8 +11,6 @@
  * high 档用 1.5 倍超采样提升清晰度（受显卡绘图缓冲上限约束）。
  * CSS2D 标签按 CSS 尺寸定位，不受 pixelRatio 影响，不会因此错位。
  */
-
-import sceneConfig from '../config/scene-config'
 
 const MB = 1024 * 1024
 
@@ -78,16 +76,25 @@ const PRESETS = {
     },
 }
 
-/** 读取并归一化部署侧配置的档位（独立项目读取 src/config/scene-config.js） */
-export function getRenderLevel() {
-    const raw = sceneConfig?.renderLevel
-    const level = String(raw || '').trim().toLowerCase()
-    return PRESETS[level] ? level : 'medium'
+/** URL 查询参数 renderLevel 枚举值到档位的映射 */
+const URL_LEVEL_MAP = {
+    0: 'low',
+    1: 'medium',
+    3: 'high',
 }
 
-/** 获取当前档位的完整预设（含 level 字段） */
+/** 读取地址栏参数，兼容 hash 路由（#/path?renderLevel=0） */
+function getUrlParam(name) {
+    const hash = window.location.hash
+    const hashQuery = hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : ''
+    return new URLSearchParams(window.location.search).get(name) ?? new URLSearchParams(hashQuery).get(name)
+}
+
+/** 获取当前档位的完整预设（含 level 字段），地址栏未传或取值非法时回退 medium */
 export function getRenderPreset() {
-    const level = getRenderLevel()
+    const raw = getUrlParam('renderLevel')
+    const mapped = URL_LEVEL_MAP[raw?.trim()]
+    const level = PRESETS[mapped] ? mapped : 'medium'
     return { level, ...PRESETS[level] }
 }
 

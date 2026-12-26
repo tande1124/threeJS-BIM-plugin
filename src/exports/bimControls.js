@@ -11,12 +11,18 @@
  *
  * 使用方式：
  *   import { bimControls } from '@ins/vam2-plugin-bim'
- *   bimControls.highlightPart('some-part-name')
- *   await bimControls.loadGltfModels(sources)
  */
+
+
 import * as THREE from 'three'
 import { getViewer, resolveViewerId } from './internal/viewerRegistry'
 import { MaterialConfigurator, clearWireframeFromMesh, isHexColor, isOpacityLockedMaterial, filterConfigByModel } from '../core/loaders/MaterialConfigurator'
+import {
+	normalizeGeoConfig,
+	resolveModelGeo,
+	upsertModelGeo,
+	cloneGeoConfig,
+} from '../utils/geo-calibration'
 
 /** 材质配置器缓存实例，按 viewerId 隔离 */
 const _matCfgCache = new Map()
@@ -32,6 +38,8 @@ const _doubleSidedState = new Map()
 const _modelOpacityState = new Map()
 /** 材质透明度原始状态缓存，避免覆盖材质自身的 transparent/opacity */
 const _materialOpacityOrigin = new WeakMap()
+/** 地理配准配置（base + models），按 viewerId 隔离 */
+const _geoConfigCache = new Map()
 
 /**
  * 材质是否自带透明度（玻璃、半透明、带 alpha 的自定义色值）。
@@ -155,7 +163,6 @@ function _loadSharedMaterialLibrary() {
 }
 
 
-/** 服务基址（独立 Vite+Vue 项目下无 @core/setting，默认空字符串） */
 const ServerService = ''
 
 /**
@@ -287,13 +294,19 @@ const bimControls = {
 		const matConfig = _materialConfigCache.get(key)
 		// 仅当配置引用材质库 ID 时才等待共享材质库；纯色值配置无需加载
 		if (_configNeedsLibrary(matConfig)) await _loadSharedMaterialLibrary()
-		// 未显式传入时复用当前场景的配准参数（window._geoInfoConfig），
+		// 未显式传入时复用当前 viewer 的配准配置，其次当前场景默认配置（window._geoInfoConfig），
 		// 叠加加载（如页面里的 loadBIMOverlay）不传 geoOrigin 也能对齐
-		const effectiveGeo = geoOrigin || window._geoInfoConfig
+		const effectiveRaw = geoOrigin || (key != null ? _geoConfigCache.get(key) : null) || window._geoInfoConfig
+		const geoConfig = normalizeGeoConfig(effectiveRaw)
+		if (geoOrigin && geoConfig && key != null) _geoConfigCache.set(key, geoConfig)
 
+		let loadedAny = false
 		for (const source of sources) {
 			try {
-				const model = await loader.loadGltf(source.url, { geo: effectiveGeo, id: source.id, name: source.name })
+				// 按模型 ID 解析各自的绝对参数；无条目时继承基准
+				const geo = geoConfig ? resolveModelGeo(geoConfig, source.id) : effectiveRaw
+				const model = await loader.loadGltf(source.url, { geo, id: source.id, name: source.name })
+				loadedAny = true
 
 				if (matConfig && matCfg) {
 					matCfg.applyConfig(matConfig, model, source.id)
@@ -319,6 +332,8 @@ const bimControls = {
 				}
 			}
 		}
+		// 全局描边已开启时，新加载的模型也需要同步生成边线（未开启则内部直接跳过）
+		if (loadedAny) getViewer(viewerId)?.refreshOutline?.()
 	},
 
 
@@ -705,7 +720,6 @@ const bimControls = {
 	},
 
 
-
 	/**
 	 * 设置所有已加载 GLB 模型的透明度（0~1），传 1 恢复材质原始透明度。
 	 * 只作用于 gltf-root 下的模型，不影响 3D Tiles / GeoJSON 等图层；
@@ -770,6 +784,17 @@ const bimControls = {
 	},
 
 	/**
+	 * 开启/关闭遮挡白边（地图配准专用）。
+	 * 开启后 BIM 被地形遮挡的部分以外廓细白线叠加显示，BIM 自身内部遮挡不产生白线；
+	 * 双透视模式下自动不生效。
+	 * @param {boolean} enabled
+	 * @param {string} [viewerId]
+	 */
+	setOccludedSilhouette(enabled, viewerId) {
+		getViewer(viewerId)?.setOccludedSilhouette(!!enabled)
+	},
+
+	/**
 	 * 开启/关闭环绕视角约束（把视角锁定在模型范围内，默认关闭）。
 	 * 开启后相机绕模型 360° 自由水平旋转；平移可用但 target 被夹紧在模型范围内；俯仰角受限、缩放收紧。
 	 * @param {boolean} enabled
@@ -814,17 +839,83 @@ const bimControls = {
 	},
 
 	/**
-	 * 动态更新所有 GLB 模型的场景偏移配置（无需重新加载模型）。
-	 * @param {Object} newGeoInfo
+	 * 读取指定模型当前的配准参数（从世界位姿反算；无法反算时回退配置解析值）。
+	 * @param {string} sourceId - 模型来源 ID
+	 * @param {string} [viewerId]
+	 * @returns {Object|null}
+	 */
+	getModelGeoOrigin(sourceId, viewerId) {
+		const actual = getViewer(viewerId)?.getGltfGeoOrigin?.(sourceId)
+		if (actual) return actual
+		const cfg = this.getGeoConfig(viewerId)
+		return cfg ? resolveModelGeo(cfg, sourceId) : null
+	},
+
+	/**
+	 * 获取当前 viewer 的配准配置（base + models 结构副本）。
+	 * @param {string} [viewerId]
+	 * @returns {Object|null}
+	 */
+	getGeoConfig(viewerId) {
+		const key = _viewerKey(viewerId)
+		const cached = key != null ? _geoConfigCache.get(key) : null
+		return cloneGeoConfig(cached || normalizeGeoConfig(window._geoInfoConfig))
+	},
+
+	/**
+	 * 清空指定 viewer（或全部）的配准配置缓存，用于切换场景时避免沿用旧参数。
+	 * @param {string} [viewerId]
+	 */
+	clearGeoConfig(viewerId) {
+		if (viewerId !== undefined) {
+			const key = _viewerKey(viewerId)
+			if (key != null) _geoConfigCache.delete(key)
+		} else {
+			_geoConfigCache.clear()
+		}
+		window._geoInfoConfig = null
+	},
+
+	/**
+	 * 动态更新 GLB 模型的配准配置（无需重新加载模型）。
+	 *
+	 * 支持多模型配置（base + 每模型增量/独立条目）与扁平参数（整体视为 base）。
+	 * 仅影响 GLB 模型，3D Tiles 不受影响。
+	 * @param {Object} newGeoInfo - 多模型配准配置或扁平绝对参数
 	 * @param {string} [viewerId]
 	 * @returns {Promise<boolean>}
 	 */
 	async setGltfGeoOrigin(newGeoInfo, viewerId) {
+		const config = normalizeGeoConfig(newGeoInfo)
+		if (!config) return false
 		// 关闭全局描边，避免影响模型偏移效果
 		this.setGlobalOutline(false, viewerId)
-		// 同步全局参数，保证后续叠加加载的模型使用同一套配准参数
-		if (newGeoInfo) window._geoInfoConfig = newGeoInfo
-		return getViewer(viewerId)?.setGltfGeoOrigin(newGeoInfo) ?? false
+		// 同步配置缓存，保证后续叠加加载的模型使用同一套配准参数
+		const key = _viewerKey(viewerId)
+		if (key != null) _geoConfigCache.set(key, config)
+		window._geoInfoConfig = config
+		return getViewer(viewerId)?.setGltfGeoOrigin(config) ?? false
+	},
+
+	/**
+	 * 只更新指定模型的配准参数（写入该模型自己的增量/独立条目，其他模型不变）。
+	 * @param {string} sourceId - 模型来源 ID
+	 * @param {Object} geoInfo - 该模型的绝对配准参数
+	 * @param {string} [viewerId]
+	 * @returns {Promise<boolean>}
+	 */
+	async setModelGeoOrigin(sourceId, geoInfo, viewerId) {
+		const key = _viewerKey(viewerId)
+		const current = (key != null ? _geoConfigCache.get(key) : null) || normalizeGeoConfig(window._geoInfoConfig)
+		const next = upsertModelGeo(current, sourceId, geoInfo)
+		if (!next) return false
+		this.setGlobalOutline(false, viewerId)
+		if (key != null) _geoConfigCache.set(key, next)
+		window._geoInfoConfig = next
+		// 只重新定位该模型，避免其他模型重复套矩阵与自检日志
+		const geo = resolveModelGeo(next, sourceId)
+		if (!geo) return false
+		return getViewer(viewerId)?.setModelGeoOrigin?.(sourceId, geo) ?? false
 	},
 
 
@@ -839,28 +930,6 @@ const bimControls = {
 	 */
 	setGlobalOutline(enabled, viewerId) {
 		getViewer(viewerId)?.setGlobalOutline(enabled)
-	},
-
-	/**
-	 * 开启/关闭「遮挡白边」。
-	 *
-	 * BIM 实体照常渲染；只有被地形挡住的部分，其外廓以细白线叠加显示，
-	 * 用于看清被地形掩埋的模型范围。
-	 *
-	 * @param {boolean} enabled
-	 * @param {string} [viewerId]
-	 */
-	setOccludedSilhouette(enabled, viewerId) {
-		getViewer(viewerId)?.setOccludedSilhouette(enabled)
-	},
-
-	/**
-	 * 遮挡白边是否已开启。
-	 * @param {string} [viewerId]
-	 * @returns {boolean}
-	 */
-	getOccludedSilhouette(viewerId) {
-		return getViewer(viewerId)?.getOccludedSilhouette?.() ?? false
 	},
 
 	/**
@@ -963,12 +1032,14 @@ const bimControls = {
 			_materialConfigCache.delete(key)
 			_doubleSidedState.delete(key)
 			_modelOpacityState.delete(key)
+			_geoConfigCache.delete(key)
 		} else {
 			for (const [, matCfg] of _matCfgCache) matCfg.clearCache()
 			_matCfgCache.clear()
 			_materialConfigCache.clear()
 			_doubleSidedState.clear()
 			_modelOpacityState.clear()
+			_geoConfigCache.clear()
 		}
 		window._geoInfoConfig = null
 		window._envConfig = null

@@ -72,6 +72,8 @@ export class TileModelLoader {
     tilesetSource = null
     /** 是否有瓦片集加载完成 */
     ready = false
+    /** whenReady 等待中的结束回调集合，地形清空/移除时立即结算避免调用方空等到超时 */
+    _readyWaiters = new Set()
 
     /** 当前地形透明度 (1 = 不透明) */
     _tileOpacity = 1
@@ -359,17 +361,25 @@ export class TileModelLoader {
         if (isReady()) return Promise.resolve()
 
         return new Promise((resolve) => {
-            const timerId = window.setInterval(() => {
-                if (isReady()) {
-                    window.clearInterval(timerId)
-                    resolve()
-                }
-            }, 100)
-            window.setTimeout(() => {
-                window.clearInterval(timerId)
+            let timerId = null
+            let timeoutId = null
+            const finish = () => {
+                if (!this._readyWaiters.delete(finish)) return
+                if (timerId !== null) window.clearInterval(timerId)
+                if (timeoutId !== null) window.clearTimeout(timeoutId)
                 resolve()
-            }, timeout)
+            }
+            this._readyWaiters.add(finish)
+            timerId = window.setInterval(() => {
+                if (isReady()) finish()
+            }, 100)
+            timeoutId = window.setTimeout(finish, timeout)
         })
+    }
+
+    /** 立即结算所有 whenReady 等待者（地形被清空或移除时调用） */
+    _resolveReadyWaiters() {
+        for (const finish of [...this._readyWaiters]) finish()
     }
 
     // ========== 透明度控制 ==========
@@ -473,6 +483,8 @@ export class TileModelLoader {
         this.ready = false
         // 材质已随渲染器释放，清掉强引用集合避免泄漏
         this._tileOpacityTargets.clear()
+        // 地形已清空，立即结束等待中的 whenReady，避免剩余轮询/超时定时器与调用方空等
+        this._resolveReadyWaiters()
     }
 
     /**
@@ -497,6 +509,7 @@ export class TileModelLoader {
         if (this.tilesRenderers.length === 0) {
             this.ready = false
             this.tilesetSource = null
+            this._resolveReadyWaiters()
         }
         // 预算按剩余数据源重新均分，否则剩余渲染器仍沿用删除前的份额
         this._applyMemoryBudgetToAll()

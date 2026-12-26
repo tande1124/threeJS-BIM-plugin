@@ -61,7 +61,7 @@ function cloneEntry(entry) {
 
 /**
  * 归一化材质库配置，兼容两种结构：
- * - { version, categories: { solid: [...], tex: [...] } }
+ * - {  categories: { solid: [...], tex: [...] } }
  * - { solid: [...], tex: [...] }
  *
  * 逐条校验 id 唯一性，非法条目丢弃并告警，避免宿主配置错误中断渲染。
@@ -289,7 +289,6 @@ export class MaterialConfigurator {
 	lib
 	renderer
 	libraryBaseUrl
-	version = 1
 	/** 材质库是否已加载（避免未加载时误用空库） */
 	loaded = false
 	/** ID → { type, idx } 映射表 */
@@ -311,7 +310,6 @@ export class MaterialConfigurator {
 		this.lib = createEmptyLibrary()
 		if (options.library) {
 			this.lib = normalizeLibrary(options.library)
-			this.version = options.library?.version ?? 1
 			this.loaded = true
 		}
 		this.buildIdMap()
@@ -527,7 +525,6 @@ export class MaterialConfigurator {
 			materials: [...this.materialCache.values()],
 			edgeMaterials: [...this.edgeLineMatCache.values()],
 		}
-		this.version = lib?.version ?? 1
 		this.lib = normalizeLibrary(lib)
 		this.buildIdMap()
 		this.loaded = true
@@ -565,6 +562,8 @@ export class MaterialConfigurator {
 		lineSegments.name = '_wireframeEdge'
 		lineSegments.renderOrder = 1
 		lineSegments.raycast = () => { }  // 不参与拾取
+		// 继承所属网格的图层，保证双透视（Layer 1）下边线与模型一起渲染
+		lineSegments.layers.mask = mesh.layers.mask
 		mesh.add(lineSegments)
 
 		// 克隆材质后再修改透明度，避免污染 materialCache 中的共享实例

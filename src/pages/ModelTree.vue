@@ -10,7 +10,6 @@
         @change="onVisibilityChange"
       />
       <span class="node-name">{{ node.name }}</span>
-      <el-tag size="small" type="info">{{ node.type }}</el-tag>
       <span v-if="node.children.length" class="child-count">({{ node.children.length }})</span>
     </div>
     <div v-show="expanded && node.children.length" class="tree-children">

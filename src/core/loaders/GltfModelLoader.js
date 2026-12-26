@@ -9,6 +9,7 @@ import {
     gaussKrugerForward,
     scenePositionToLonLat,
 } from '../../utils/geo-coordinate'
+import { normalizeGeoConfig, resolveModelGeo, normalizeGeo } from '../../utils/geo-calibration'
 
 // TODO--禁用 GLTFLoader 对节点名称的清洗（空格→下划线、移除 [ ] . : /）。
 // GLB 模型中常用方括号标注编号，如 "第 0001 单元 [32845CDAB621]"，
@@ -117,6 +118,8 @@ export class GltfModelLoader {
                 // 名字交给包装容器：场景节点若保留名字，拾取时会被当成「部件」
                 // （resolvePartObject 取最近的有名祖先），未命名网格会误选整个模型
                 model.name = ''
+                // 标记为居中包装内的原始 scene 节点，模型树构建时跳过该层
+                model.userData._centerScene = true
                 model.position.sub(centerOffset)
                 wrapper.add(model)
                 model = wrapper
@@ -226,7 +229,11 @@ export class GltfModelLoader {
     setLayer(layer) {
         this.currentLayer = layer
         this.root.traverse((obj) => {
-            if (obj.isMesh) obj.layers.set(layer)
+            // 线框边线（LineSegments）等渲染对象随所属网格一起切换图层，
+            // 否则双透视模式下会残留在 Layer 0 与 GLB 渲染层不一致
+            if (obj.isMesh || obj.isLine || obj.isLineSegments || obj.isPoints) {
+                obj.layers.set(layer)
+            }
         })
     }
 
@@ -736,19 +743,17 @@ export class GltfModelLoader {
     /**
      * 动态更新所有 GLB 模型的地理配准参数（无需重新加载）。
      *
-     * 配准参数是完整的绝对定位参数：newMatrix = ecefToScene · T(原点) · B(东,上,南) · Ry(方向角)，
-     * 直接应用到每个模型。中央子午线 + 三个偏移 + 方向角 完全决定模型的位置与朝向，
-     * 不依赖模型当前状态，因此「输入控制点坐标 → 算出参数 → 应用」可精确复现。
+     * 支持两种入参：
+     * - 多模型配置（base + 每模型增量/独立条目）：按 sourceId 解析出每个模型自己的
+     *   绝对参数后分别应用；
+     * - 扁平绝对参数（centralMeridianDeg + offsetX/Y/Z + headingDeg）：
+     *   整体视为 base，所有模型共用同一套参数。
      *
-     * 所有模型共享同一套 geoOrigin，因此只计算一次矩阵，毫秒级完成。
+     * 配准参数是完整的绝对定位参数：newMatrix = ecefToScene · T(原点) · B(东,上,南) · Ry(方向角)，
+     * 直接应用到每个模型，不依赖模型当前状态。
      * 仅影响 GLB 模型，3D Tiles 不受影响。
      *
-     * @param {Object} newGeoInfo - 新的地理配准参数
-     * @param {number} newGeoInfo.centralMeridianDeg - 中央子午线经度（度）
-     * @param {number} newGeoInfo.offsetX - 东坐标（米）
-     * @param {number} newGeoInfo.offsetY - 北坐标（米）
-     * @param {number} [newGeoInfo.offsetZ=0] - 高程（米）
-     * @param {number} [newGeoInfo.headingDeg=0] - 绕模型自身竖直轴的方向角（度）
+     * @param {Object} newGeoInfo - 新的配准配置（多模型配置或扁平参数）
      * @returns {Promise<boolean>} 是否成功更新
      */
     async setGltfGeoOrigin(newGeoInfo) {
@@ -758,11 +763,18 @@ export class GltfModelLoader {
             return false
         }
 
+        const config = normalizeGeoConfig(newGeoInfo)
+        if (!config) {
+            console.warn('[GltfModelLoader] setGltfGeoOrigin：配准参数无效，已跳过。')
+            return false
+        }
+
         // 等待 3D Tiles 就绪（与 applyGeoReference 一致）
         await this.deps.whenTerrainReady?.()
 
-        let ecefToScene = this.deps.getEcefToSceneTransform?.() ?? null
-        if (!ecefToScene) {
+        const terrainTransform = this.deps.getEcefToSceneTransform?.() ?? null
+        const usedFallback = !terrainTransform
+        if (usedFallback) {
             // 地形变换不可用（没有地形 / 加载失败 / 等待超时）：先用回退矩阵临时定位，
             // 标记 _usedFallbackEcef，地形就绪后由 reapplyPendingGeoReference 自动纠正
             console.warn(
@@ -770,18 +782,59 @@ export class GltfModelLoader {
                 '模型会被放到场景原点（≈地形 recenter 后的中心），位置与传入参数不一致；' +
                 '瓦片集加载完成后会自动重新配准。若地形明明已加载，请检查 getEcefToSceneTransform()。',
             )
-            ecefToScene = createEcefToSceneFromGeoInfo(newGeoInfo)
-            for (const model of models) {
-                this._applyGeoMatrix(model, newGeoInfo, ecefToScene, true)
-            }
-            return true
         }
 
         // 绝对定位：新矩阵完全决定模型的位姿，与它当前在哪、被拖到哪无关
+        let applied = 0
         for (const model of models) {
-            this._applyGeoMatrix(model, newGeoInfo, ecefToScene, false)
+            const sourceId = model.userData?.sourceId
+            const geo = resolveModelGeo(config, sourceId)
+            if (!geo) continue
+            const ecefToScene = terrainTransform || createEcefToSceneFromGeoInfo(geo)
+            this._applyGeoMatrix(model, geo, ecefToScene, usedFallback)
+            applied++
         }
+        return applied > 0
+    }
+
+    /**
+     * 只更新指定模型的地理配准参数（不影响其他模型）。
+     * 模型尚未加载或参数无效时返回 false。
+     *
+     * @param {string} sourceId - 模型来源 ID（userData.sourceId）
+     * @param {Object} geoInfo - 绝对配准参数（扁平结构）
+     * @returns {Promise<boolean>}
+     */
+    async setModelGeoOrigin(sourceId, geoInfo) {
+        const model = this.root.children.find((child) => child.userData?.sourceId === sourceId)
+        if (!model) {
+            console.warn(`[GltfModelLoader] setModelGeoOrigin：未找到模型 ${sourceId}。`)
+            return false
+        }
+        const geo = normalizeGeo(geoInfo)
+        if (!geo) {
+            console.warn('[GltfModelLoader] setModelGeoOrigin：配准参数无效。')
+            return false
+        }
+
+        await this.deps.whenTerrainReady?.()
+
+        const terrainTransform = this.deps.getEcefToSceneTransform?.() ?? null
+        const usedFallback = !terrainTransform
+        const ecefToScene = terrainTransform || createEcefToSceneFromGeoInfo(geo)
+        this._applyGeoMatrix(model, geo, ecefToScene, usedFallback)
         return true
+    }
+
+    /**
+     * 按 sourceId 反算指定模型当前的配准参数（从世界位姿反算）。
+     * @param {string} sourceId
+     * @returns {Object|null}
+     */
+    readGeoOriginById(sourceId) {
+        const model = this.root.children.find((child) => child.userData?.sourceId === sourceId)
+        if (!model) return null
+        return this.readGeoOrigin(model)
     }
 
     // ========== 纹理质量增强 ==========
@@ -1018,12 +1071,21 @@ export class GltfModelLoader {
 
         // 递归构建模型树节点
         function buildTreeNode(obj) {
-            return {
+            const node = {
                 id: obj.id,
                 name: obj.userData?.displayName || obj.name || '(未命名)',
                 type: obj.type,
-                children: obj.children.map((c) => buildTreeNode(c))
+                children: []
             }
+            for (const child of obj.children) {
+                if (child.userData?._centerScene) {
+                    // 跳过居中包装内的原始 scene 节点，把其子节点提升到当前层
+                    node.children.push(...child.children.map((c) => buildTreeNode(c)))
+                } else {
+                    node.children.push(buildTreeNode(child))
+                }
+            }
+            return node
         }
     }
 }

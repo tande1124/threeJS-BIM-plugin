@@ -471,10 +471,30 @@ export default defineComponent({
 
 		/**
 		 * 反查模型当前实际的配准参数（从世界位姿反算），用于核对保存值与落点。
+		 * @param {string} [sourceId] - 指定模型；省略时取第一个模型
 		 * @returns {Object|null}
 		 */
-		getGltfGeoOrigin() {
+		getGltfGeoOrigin(sourceId) {
+			if (sourceId) return bimControls.getModelGeoOrigin(sourceId, this.viewerId)
 			return bimControls.getGltfGeoOrigin(this.viewerId)
+		},
+
+		/**
+		 * 只更新指定模型的配准参数（其他模型不受影响）。
+		 * @param {string} sourceId - 模型来源 ID
+		 * @param {Object} geoInfo - 该模型的绝对配准参数
+		 * @returns {Promise<boolean>}
+		 */
+		async setModelGeoOrigin(sourceId, geoInfo) {
+			return bimControls.setModelGeoOrigin(sourceId, geoInfo, this.viewerId)
+		},
+
+		/**
+		 * 获取当前 viewer 的多模型配准配置（base + models 结构副本）。
+		 * @returns {Object|null}
+		 */
+		getGeoConfig() {
+			return bimControls.getGeoConfig(this.viewerId)
 		},
 
 		/**

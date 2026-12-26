@@ -97,6 +97,12 @@ export class EnvironmentManager {
 
     /** HDR 环境贴图（EXR），为 PBR 材质提供环境反射与背景 */
     hdrTexture = null
+    /** 当前已加载/正在加载的 HDR 路径，用于避免重复加载同一张贴图 */
+    _hdrPath = null
+    /** 同一路径正在进行的 HDR 加载 Promise（复用，避免并发重复请求） */
+    _hdrLoading = null
+    /** HDR 异步加载序号：新请求发起或销毁时递增，过期回调直接丢弃 */
+    _hdrLoadToken = 0
     /** 渐变背景纹理（envMap 关闭时的回退背景） */
     gradientBgTexture = null
 
@@ -124,6 +130,8 @@ export class EnvironmentManager {
     bloomPass = null
     /** OutlinePass 实例：选中部件描边发光（独立 RT 叠加，不加入 composer 管线） */
     outlinePass = null
+    /** OutlinePass 实例：地图配准时的遮挡白边（仅地形遮挡部分显示白色轮廓） */
+    occludedOutlinePass = null
     /** OutlinePass 专用相机（只渲染模型层，不含全局描边/标签） */
     outlineCamera = null
     /** RenderPass 实例 */
@@ -315,6 +323,9 @@ export class EnvironmentManager {
         this.outlinePass.selectedObjects = []
         this.outlinePass.renderToScreen = false
 
+        // 遮挡白边 OutlinePass 不在此处创建：按需在 ensureOccludedOutlinePass() 中懒创建，
+        // 避免未使用时也常驻占用多张全分辨率 RT 显存。
+
         // UnrealBloomPass：泛光后处理（始终在管道中，通过 enabled 切换）。
         // 放在 OutputPass 之前：Bloom 基于线性 HDR 数据计算，避免二次色调映射。
         this.bloomPass = new UnrealBloomPass(
@@ -359,6 +370,51 @@ export class EnvironmentManager {
     }
 
     /**
+     * 懒创建遮挡白边 OutlinePass（仅首次开启时调用）。
+     * 选中整个 BIM 模型：可见边设为黑色（叠加后不留痕迹），
+     * 被地形遮挡的隐藏边设为白色细线；与选中描边共用专用相机，不进入 composer 管线。
+     * @returns {OutlinePass|null}
+     */
+    ensureOccludedOutlinePass() {
+        if (!this.composer || !this.outlineCamera) return null
+        if (this.occludedOutlinePass) return this.occludedOutlinePass
+
+        const size = this.renderer.getSize(new THREE.Vector2())
+        const pixelRatio = this.renderer.getPixelRatio()
+        const pass = new OutlinePass(
+            new THREE.Vector2(size.x * pixelRatio, size.y * pixelRatio), this.scene, this.outlineCamera
+        )
+        pass.edgeStrength = 2.0
+        pass.edgeGlow = 0.0
+        pass.edgeThickness = 0.5
+        pass.visibleEdgeColor.set(0x000000)
+        pass.hiddenEdgeColor.set(0xffffff)
+        pass.selectedObjects = []
+        pass.renderToScreen = false
+
+        this.occludedOutlinePass = pass
+        return pass
+    }
+
+    /** 释放遮挡白边 OutlinePass 及其内部 RT（关闭功能时调用，下次开启按需重建） */
+    disposeOccludedOutlinePass() {
+        if (!this.occludedOutlinePass) return
+        this.occludedOutlinePass.dispose()
+        this.occludedOutlinePass = null
+    }
+
+    /**
+     * 更新遮挡白边 OutlinePass 的选中对象（每帧调用）。
+     * 传入整个 GLB 模型的网格列表：全部选中后 BIM 内部互相遮挡不算隐藏边，
+     * 只有未被选中的地形遮挡部分才会被判定为隐藏边并绘制白色轮廓。
+     * @param {THREE.Object3D[]} meshes
+     */
+    updateOccludedOutline(meshes) {
+        if (!this.occludedOutlinePass) return
+        this.occludedOutlinePass.selectedObjects = meshes || []
+    }
+
+    /**
      * 同步 OutlinePass 专用相机（每帧调用）。
      *
      * 复制主相机的位置/投影等参数，但图层只保留模型层（0=外壳，1=GLB）。
@@ -392,14 +448,11 @@ export class EnvironmentManager {
      * 1. OutlinePass.render() 输出到内部 RT（描边像素有 alpha=1，背景 alpha=0）
      * 2. 用 alpha 混合将 RT 叠加到屏幕（alpha=0 区域完全透明，描边像素正常显示）
      *
-     * @param {Object} [options]
-     * @param {THREE.Blending} [options.blending] - 叠加混合方式，默认 NormalBlending。
-     *   需要“只保留某一种描边颜色”时用 AdditiveBlending：
-     *   被置为黑色的描边在加法混合下贡献为 0，不会形成半透明黑边。
+     * @param {OutlinePass} [pass=this.outlinePass] - 要叠加的 OutlinePass（选中描边 / 遮挡白边）
      */
-    renderOutlineOverlay({ blending = THREE.NormalBlending } = {}) {
-        if (!this.composer || !this.outlinePass) return
-        if (!this.outlinePass.selectedObjects?.length) return
+    renderOutlineOverlay(pass = this.outlinePass) {
+        if (!this.composer || !pass) return
+        if (!pass.selectedObjects?.length) return
 
         const renderer = this.renderer
         const size = renderer.getSize(new THREE.Vector2())
@@ -434,8 +487,6 @@ export class EnvironmentManager {
         const savedAutoClear = renderer.autoClear
         const savedCC = renderer.getClearColor(new THREE.Color())
         const savedCA = renderer.getClearAlpha()
-        const overlayMat = this._overlayQuad?.material
-        const savedBlending = overlayMat?.blending
 
         // 快照会被 OutlinePass 改写的可见性，异常时必须兜底恢复：
         // 1) 所有 mesh（_changeVisibilityOfNonSelectedObjects 会逐个改写）
@@ -445,7 +496,7 @@ export class EnvironmentManager {
         this.scene.traverse((obj) => {
             if (obj.isMesh) visibility.set(obj, obj.visible)
         })
-        for (const mesh of this.outlinePass.selectedObjects) {
+        for (const mesh of pass.selectedObjects) {
             let node = mesh
             while (node) {
                 if (!visibility.has(node)) visibility.set(node, node.visible)
@@ -471,17 +522,16 @@ export class EnvironmentManager {
             renderer.autoClear = true
             renderer.clear(true, true, false)
 
-            this.outlinePass.render(
+            pass.render(
                 renderer,
                 this._outlineRTWrite,  // writeBuffer
                 this._outlineRT,       // readBuffer（OutlinePass 实际的写入目标）
             )
 
-            // 用指定的混合方式将描边叠加到屏幕
+            // 用 alpha 混合将描边叠加到屏幕
             // outlineRT 的 alpha=0 区域完全透明，描边像素正常显示
             if (this._overlayQuad) {
                 this._overlayQuad.material.map = this._outlineRT.texture
-                this._overlayQuad.material.blending = blending
                 renderer.setRenderTarget(null)
                 renderer.autoClear = false
                 renderer.render(this._overlayScene, this._overlayCam)
@@ -496,7 +546,6 @@ export class EnvironmentManager {
                 if (obj.visible !== visible) obj.visible = visible
             }
             visibility.clear()
-            if (overlayMat) overlayMat.blending = savedBlending
 
             renderer.setRenderTarget(savedRT)
             renderer.setClearColor(savedCC, savedCA)
@@ -518,6 +567,10 @@ export class EnvironmentManager {
             const pr = this.renderer.getPixelRatio()
             this.outlinePass.setSize(width * pr, height * pr)
         }
+        if (this.occludedOutlinePass) {
+            const pr = this.renderer.getPixelRatio()
+            this.occludedOutlinePass.setSize(width * pr, height * pr)
+        }
         if (this._outlineRT) {
             const pr = this.renderer.getPixelRatio()
             this._outlineRT.setSize(width * pr, height * pr)
@@ -530,6 +583,10 @@ export class EnvironmentManager {
 
     /** 释放环境相关 GPU 资源 */
     dispose() {
+        // 让仍在进行的 HDR 异步加载结果失效，避免销毁后写回纹理
+        this._hdrLoadToken++
+        this._hdrLoading = null
+        this._hdrPath = null
         if (this.scene.environment) {
             this.scene.environment.dispose()
             this.scene.environment = null
@@ -723,7 +780,15 @@ export class EnvironmentManager {
         const sh = dl.shadow
         if (sh.enabled) {
             mainLight.castShadow = true
-            mainLight.shadow.mapSize.set(sh.resolution ?? 4096, sh.resolution ?? 4096)
+            const res = sh.resolution ?? 4096
+            // 仅分辨率变化时才释放重建阴影贴图，避免拖动任意环境参数时反复销毁分配
+            if (mainLight.shadow.mapSize.x !== res || mainLight.shadow.mapSize.y !== res) {
+                mainLight.shadow.mapSize.set(res, res)
+                if (mainLight.shadow.map) {
+                    mainLight.shadow.map.dispose()
+                    mainLight.shadow.map = null
+                }
+            }
             const range = sh.range ?? 62
             const ox = sh.offsetX ?? 0
             const oy = sh.offsetY ?? 0
@@ -734,11 +799,6 @@ export class EnvironmentManager {
             mainLight.shadow.camera.near = 0.5
             mainLight.shadow.camera.far = Math.max(range * 4, mainLight.position.length() + range)
             mainLight.shadow.bias = sh.bias ?? -0.001
-            // 重新开启阴影时强制刷新 shadow map
-            if (mainLight.shadow.map) {
-                mainLight.shadow.map.dispose()
-                mainLight.shadow.map = null
-            }
             mainLight.shadow.needsUpdate = true
             // 首次加载或模型加载后确保所有 mesh 有 castShadow/receiveShadow
             if (!this._meshShadowsInitialized) {
@@ -812,24 +872,53 @@ export class EnvironmentManager {
         return this.gradientBgTexture
     }
 
-    /** 加载 HDR 环境贴图（EXR 格式） */
+    /**
+     * 加载 HDR 环境贴图（EXR 格式）。
+     * 同一路径已加载或正在加载时直接复用，避免重复请求；
+     * 切换路径时旧贴图会被释放，过期的异步回调直接丢弃。
+     */
     loadHdrEnvironment(path) {
         if (!path) return Promise.resolve()
-        return new Promise((resolve) => {
+        if (this._hdrPath === path && (this.hdrTexture || this._hdrLoading)) {
+            return this._hdrLoading || Promise.resolve()
+        }
+        const token = ++this._hdrLoadToken
+        this._hdrPath = path
+        const task = new Promise((resolve) => {
             new EXRLoader().load(
                 path,
                 (tex) => {
+                    if (token !== this._hdrLoadToken) {
+                        // 已被更新的请求或销毁替代，丢弃本次结果避免泄漏
+                        tex.dispose()
+                        resolve()
+                        return
+                    }
+                    const prev = this.hdrTexture
                     tex.mapping = THREE.EquirectangularReflectionMapping
                     this.hdrTexture = tex
+                    if (prev && prev !== tex) {
+                        if (this.scene.environment === prev) this.scene.environment = null
+                        if (this.scene.background === prev) this.scene.background = null
+                        prev.dispose()
+                    }
                     resolve()
                 },
                 undefined,
                 (err) => {
+                    if (token === this._hdrLoadToken) {
+                        // 允许后续重试同一路径
+                        this._hdrPath = null
+                    }
                     console.warn('[EnvironmentManager] HDR 加载失败', err)
                     resolve()
                 },
             )
+        }).finally(() => {
+            if (token === this._hdrLoadToken) this._hdrLoading = null
         })
+        this._hdrLoading = task
+        return task
     }
 
     // ========== 后期泛光 (Bloom) ==========
@@ -878,6 +967,7 @@ export class EnvironmentManager {
         if (this.outlinePass) {
             this.outlinePass.dispose()
         }
+        this.disposeOccludedOutlinePass()
         if (this._dualPassInput) {
             this._dualPassInput.dispose?.()
             this._dualPassInput = null

@@ -60,6 +60,14 @@ const _oneVec = new THREE.Vector3(1, 1, 1)
 const _whiteColor = new THREE.Color(1, 1, 1)
 const _mIcon = new THREE.Matrix4()
 const _mTmp = new THREE.Matrix4()
+// billboard 朝向计算复用
+const _parentQuat = new THREE.Quaternion()
+const _faceQuat = new THREE.Quaternion()
+const _rollQuat = new THREE.Quaternion()
+const _zAxis = new THREE.Vector3(0, 0, 1)
+const _yAxis = new THREE.Vector3(0, 1, 0)
+const _tagPos = new THREE.Vector3()
+const _camPos = new THREE.Vector3()
 
 // ---------- 灰度转换（离线状态） ----------
 
@@ -819,6 +827,7 @@ export class LabelRenderer {
         container.add(highlightRing)
 
         // ---- 名称牌 ----
+        let billboardNameTag = null
         if (opts.showName && record.name) {
             const nameTag = createNameTag(record.name, opts)
             if (opts.nameTagOrientation === 'horizontal') {
@@ -847,6 +856,11 @@ export class LabelRenderer {
             if (nameTag.userData.nameTagMaterial) {
                 this.glowNameTagMaterials.add(nameTag.userData.nameTagMaterial)
             }
+            // plaque / stacked 是真 3D 网格，不会像 Sprite 自动朝向相机，需每帧 billboard；
+            // 水平模式本身是平铺语义，保持原朝向
+            if (!nameTag.isSprite && opts.nameTagOrientation !== 'horizontal') {
+                billboardNameTag = nameTag
+            }
             container.add(nameTag)
         }
 
@@ -861,6 +875,8 @@ export class LabelRenderer {
             animType: opts.animationType || 'bounce',
             labelHeight,
             phase,
+            nameTag: billboardNameTag,
+            nameTagRoll: THREE.MathUtils.degToRad(opts.nameTagRot || 0),
         }
         container.userData._anim = anim
 
@@ -1237,6 +1253,9 @@ export class LabelRenderer {
                     // Sprite 的宽高取自画布比例；3D 名称牌（Group）按等比缩放
                     baseW: (isSprite ? sprite.scale.x : 1) * opts.nameTagScale,
                     baseH: (isSprite ? sprite.scale.y : 1) * opts.nameTagScale,
+                    // 垂直模式下 3D 名称牌（plaque/stacked）需要每帧面向相机
+                    billboard: !isSprite && vertical,
+                    roll: THREE.MathUtils.degToRad(opts.nameTagRot || 0),
                 }
                 sprite.traverse((c) => c.layers.set(2))
                 if (sprite.userData.nameTagMaterial) {
@@ -1476,6 +1495,44 @@ export class LabelRenderer {
 
     // ========== 动画更新 ==========
 
+    /**
+     * 让 3D 名称牌（plaque / stacked）在水平方向上正对相机（Y 轴 billboard）。
+     * 只按相机在水平面（XZ）的方向绕 Y 轴偏航，不跟随相机俯仰/滚转，标签始终保持竖直；
+     * 叠加平面内滚转（nameTagRot）后，再抵消父节点旋转换成局部四元数。
+     */
+    faceNameTagToCamera(nameTag, roll, camera) {
+        if (!nameTag.parent) return
+        nameTag.getWorldPosition(_tagPos)
+        camera.getWorldPosition(_camPos)
+        const dx = _camPos.x - _tagPos.x
+        const dz = _camPos.z - _tagPos.z
+        // 相机几乎位于标签正上/正下方时保持上一帧朝向，避免偏航角抖动
+        if (dx * dx + dz * dz < 1e-8) return
+        const yaw = Math.atan2(dx, dz)
+        _faceQuat.setFromAxisAngle(_yAxis, yaw)
+        if (roll) _faceQuat.multiply(_rollQuat.setFromAxisAngle(_zAxis, roll))
+        nameTag.parent.getWorldQuaternion(_parentQuat)
+        nameTag.quaternion.copy(_parentQuat.invert()).multiply(_faceQuat)
+    }
+
+    /** 每帧刷新所有需要 billboard 的名称牌朝向 */
+    updateBillboards(camera) {
+        for (const container of this.labels) {
+            if (!container.visible) continue
+            if (container.parent && !container.parent.visible) continue
+            const anim = container.userData._anim
+            if (anim?.nameTag) {
+                this.faceNameTagToCamera(anim.nameTag, anim.nameTagRoll, camera)
+            }
+        }
+        for (const bucket of this.buckets.values()) {
+            if (bucket.group && !bucket.group.visible) continue
+            for (const tag of bucket.sprites) {
+                if (tag.billboard) this.faceNameTagToCamera(tag.sprite, tag.roll, camera)
+            }
+        }
+    }
+
     update(elapsedTime) {
         const delta = elapsedTime - this.prevTime
         this.prevTime = elapsedTime
@@ -1488,6 +1545,8 @@ export class LabelRenderer {
 
         // ---- 自适应缩放：根据相机距离动态调整标签大小 ----
         const camera = this.deps.getCamera?.()
+        // 3D 名称牌 billboard 必须每帧执行，放在自适应缩放的提前 return 之前
+        if (camera) this.updateBillboards(camera)
         const hasAnyLabel = this.labels.length > 0 || this.buckets.size > 0
         if (camera && hasAnyLabel) {
             // 计算相机到场景中心的距离
@@ -1715,9 +1774,11 @@ export class LabelRenderer {
         const info = this.pick(this.pickCamera, this._eventToNDC(event))
         if (!info) return
 
-        // 命中标签且配置为响应事件时，阻止事件穿透
+        // 命中标签且配置为响应事件时，阻止事件穿透：
+        // 标签与 GLB 拾取监听挂在同一个 canvas 上，stopPropagation 无法阻止同元素监听，
+        // 需用 stopImmediatePropagation 拦截后续的模型点击拾取
         if (info.pointerEvents) {
-            event.stopPropagation()
+            event.stopImmediatePropagation()
             event.preventDefault()
         }
         // 双击识别：浏览器连击时 click.detail 递增，且需命中同一标签

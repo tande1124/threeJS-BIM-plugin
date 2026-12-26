@@ -202,7 +202,7 @@ function measureText(text, fontSize) {
 
 /**
  * 合并名称牌样式默认值。所有项均可缺省：
- * - nameTagStyle: 'bubble' | 'glow' | 'plaque' | 'stacked'
+ * - nameTagStyle: 'bubble' （默认：气泡） | 'glow' （光晕）| 'plaque' （铭牌） | 'stacked' （立体字）
  * - ringColor: 主题色（边框/侧壁/竖条的兜底颜色）
  * - nameTagFontSize: 字号，默认 44
  * - nameTagPadding: [上下, 左右] 内边距（px），默认 [15, 26]；也兼容单个数字（四边相同）

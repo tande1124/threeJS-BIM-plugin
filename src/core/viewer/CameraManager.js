@@ -115,7 +115,10 @@ export class CameraManager {
             this.controls.maxAzimuthAngle = azimuthSpan
             // 3. 收紧缩放距离（radius 缺省时按当前轨道距离估算）
             const sphereR = radius ?? this.camera.position.distanceTo(this.controls.target)
-            this._savedMaxDistance = this.controls.maxDistance
+            // 已处于约束状态时不能再次覆盖保存值，否则原始 maxDistance 丢失无法还原
+            if (this._savedMaxDistance === undefined) {
+                this._savedMaxDistance = this.controls.maxDistance
+            }
             this.controls.maxDistance = Math.max(sphereR * maxDistanceFactor, this.controls.minDistance)
             // 4. 平移夹紧：允许平移，但 target 始终限制在模型范围内（参照 clampPan 写法）
             this._panCenter = center

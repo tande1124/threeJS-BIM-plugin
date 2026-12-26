@@ -21,8 +21,6 @@ const reg = /_\d+$/ // 去掉_1这样的后缀
  */
 const GLOBAL_OUTLINE_LAYER = 3;
 
-
-
 /**
  * BIM 查看器控制器。
  *
@@ -32,7 +30,7 @@ const GLOBAL_OUTLINE_LAYER = 3;
 export class BimViewerController {
     // ---- Three.js 核心对象 ----
     scene = new THREE.Scene();
-    /** 渲染档位预设（biz-config.js 的 renderLevel，默认 medium） */
+    /** 渲染档位预设（依据 URL 参数 renderLevel，缺省 medium） */
     renderPreset = getRenderPreset();
     renderer = new THREE.WebGLRenderer({
         // 抗锯齿由渲染档位控制（low 档关闭以降低带宽与显存开销）
@@ -101,13 +99,9 @@ export class BimViewerController {
         opacity: 0.5,
     };
 
-    // ---- 遮挡白边（被地形遮挡的 BIM 外廓用细白线显示） ----
-    /** 是否开启遮挡白边 */
+    // ---- 遮挡白边（地图配准专用：地形遮挡的 BIM 部分绘制白色轮廓） ----
     _occludedSilhouetteEnabled = false;
-    /** 参与遮挡白边计算的 BIM 网格 */
-    _occludedSilhouetteMeshes = [];
-    /** 已收集网格时的 GLB 模型数量，用于模型增删后刷新 */
-    _occludedSilhouetteChildCount = 0;
+    _occludedMeshCache = null;
 
     /**
      * @param {Object} [callbacks={}]
@@ -153,7 +147,7 @@ export class BimViewerController {
                 }
                 // 只在首次 tileset 加载完成时自动定位相机
                 if (!isFirst) return;
-                const cameraCfg = window._cameraConfig || sceneConfig?.cameraConfig;
+                const cameraCfg = sceneConfig?.cameraConfig;
                 if (cameraCfg) {
                     this.applyCameraConfig(cameraCfg);
                 } else if (
@@ -378,16 +372,24 @@ export class BimViewerController {
      * @returns {boolean} 是否成功移除
      */
     removeModel(id, type) {
+        let removed = false;
         if (type === "3dtiles") {
-            return this.tileModelLoader.removeById(id);
+            removed = this.tileModelLoader.removeById(id);
+        } else if (type === "glb" || type === "gltf") {
+            removed = this.gltfModelLoader.removeById(id);
+        } else {
+            // 未指定类型：两端都尝试
+            const a = this.tileModelLoader.removeById(id);
+            const b = this.gltfModelLoader.removeById(id);
+            removed = a || b;
         }
-        if (type === "glb" || type === "gltf") {
-            return this.gltfModelLoader.removeById(id);
+        if (removed && type !== "3dtiles") {
+            // 模型移除后清空遮挡白边网格缓存，避免继续引用已释放的网格
+            this._occludedMeshCache = null;
+            // 全局描边依赖当前模型网格，需同步重建，避免残留悬空边线
+            if (this._globalOutlineEnabled) this._refreshGlobalOutline();
         }
-        // 未指定类型：两端都尝试
-        const a = this.tileModelLoader.removeById(id);
-        const b = this.gltfModelLoader.removeById(id);
-        return a || b;
+        return removed;
     }
 
     /**
@@ -425,10 +427,22 @@ export class BimViewerController {
     }
 
     /**
+     * 只更新指定模型的配准参数。
+     * @param {string} sourceId - 模型来源 ID
+     * @param {Object} geoInfo - 绝对配准参数
+     * @returns {Promise<boolean>}
+     */
+    async setModelGeoOrigin(sourceId, geoInfo) {
+        return this.gltfModelLoader.setModelGeoOrigin(sourceId, geoInfo);
+    }
+
+    /**
      * 反查模型当前的配准参数（从世界位姿反算），用于核对保存值与实际落点。
+     * @param {string} [sourceId] - 指定模型；省略时取第一个模型
      * @returns {Object|null}
      */
-    getGltfGeoOrigin() {
+    getGltfGeoOrigin(sourceId) {
+        if (sourceId) return this.gltfModelLoader.readGeoOriginById(sourceId);
         return this.gltfModelLoader.readGeoOrigin();
     }
 
@@ -440,6 +454,27 @@ export class BimViewerController {
     /** 获取当前双相机透视模式状态 */
     getDualPass() {
         return this.dualPass;
+    }
+
+    /**
+     * 开启/关闭遮挡白边（地图配准专用）。
+     * 开启后 BIM 被地形遮挡的部分以外廓白色细线叠加显示，BIM 自身内部遮挡不产生白线；
+     * 双透视模式下 BIM 本就叠加在地形之上，功能自动不生效。
+     * @param {boolean} enabled
+     */
+    setOccludedSilhouette(enabled) {
+        this._occludedSilhouetteEnabled = !!enabled;
+        if (!enabled) {
+            this._occludedMeshCache = null;
+            this.environment?.updateOccludedOutline?.([]);
+            // 关闭时释放遮挡白边专用 OutlinePass 的显存，下次开启按需重建
+            this.environment?.disposeOccludedOutlinePass?.();
+        }
+    }
+
+    /** 获取遮挡白边当前是否生效 */
+    getOccludedSilhouette() {
+        return this._occludedSilhouetteEnabled && !this.dualPass;
     }
 
     /**
@@ -596,103 +631,6 @@ export class BimViewerController {
         this._refreshGlobalOutline();
     }
 
-    // ========== 遮挡白边（被地形遮挡的 BIM 外廓细白线） ==========
-
-    /** 遮挡白边是否开启 */
-    getOccludedSilhouette() {
-        return this._occludedSilhouetteEnabled;
-    }
-
-    /**
-     * 开启/关闭「遮挡白边」。
-     *
-     * BIM 实体照常渲染；只有被地形挡住的部分，其外廓以细白线叠加显示，
-     * 用于看清被地形掩埋的模型范围。
-     *
-     * @param {boolean} enabled
-     */
-    setOccludedSilhouette(enabled) {
-        this._occludedSilhouetteEnabled = !!enabled;
-        if (this._occludedSilhouetteEnabled) {
-            this._refreshOccludedSilhouetteMeshes();
-            return;
-        }
-        this._occludedSilhouetteMeshes = [];
-        // 清空 OutlinePass 选中对象，避免关闭后残留白边
-        this.environment?.updateOutline([]);
-    }
-
-    /** 收集参与遮挡白边计算的 BIM 网格（模型增删后刷新） */
-    _refreshOccludedSilhouetteMeshes() {
-        const root = this.gltfModelLoader?.root;
-        const meshes = [];
-        root?.traverse((obj) => {
-            if (obj.isMesh && obj.visible !== false) meshes.push(obj);
-        });
-        this._occludedSilhouetteMeshes = meshes;
-        this._occludedSilhouetteChildCount = root?.children?.length ?? 0;
-    }
-
-    /**
-     * 遮挡白边叠加渲染（在正常场景渲染之后调用）。
-     *
-     * 借助 OutlinePass 的可见/隐藏边双色机制：
-     * - 非选中对象（地形）先写入描边专用深度缓冲；
-     * - BIM 掩码按深度比较把像素分为“可见 / 被地形遮挡”；
-     * - 可见边颜色设为黑色（叠加后不可见），隐藏边颜色设为白色，
-     *   因此屏幕上只会出现“被地形遮挡”的 BIM 外廓白线。
-     *
-     * 线条粗细/强度通过 OutlinePass 的 edgeThickness / edgeStrength 临时收紧，
-     * 渲染完成后立即还原，不影响选中部件描边样式。
-     *
-     * @param {THREE.Camera} cam
-     */
-    _renderOccludedSilhouette(cam) {
-        if (!this._occludedSilhouetteEnabled) return;
-        // 双透视模式下 BIM 本就整体叠加在地形之上，不存在遮挡关系
-        if (this.dualPass) return;
-        if (!this.environment?.hasComposer()) return;
-
-        const root = this.gltfModelLoader?.root;
-        if (!root) return;
-        if (root.children.length !== this._occludedSilhouetteChildCount) {
-            this._refreshOccludedSilhouetteMeshes();
-        }
-        if (this._occludedSilhouetteMeshes.length === 0) return;
-
-        const pass = this.environment.outlinePass;
-        if (!pass) return;
-
-        const savedVisibleColor = pass.visibleEdgeColor.clone();
-        const savedHiddenColor = pass.hiddenEdgeColor.clone();
-        const savedThickness = pass.edgeThickness;
-        const savedStrength = pass.edgeStrength;
-        const savedGlow = pass.edgeGlow;
-
-        try {
-            // 可见部分不描边（黑色叠加不可见），只保留被地形遮挡的外廓白线
-            pass.visibleEdgeColor.set(0x000000);
-            pass.hiddenEdgeColor.set(0xffffff);
-            pass.edgeThickness = 0.5;
-            pass.edgeStrength = 2.0;
-            pass.edgeGlow = 0;
-
-            this.environment.syncOutlineCamera(cam);
-            this.environment.updateOutline(this._occludedSilhouetteMeshes);
-            // 加法混合：黑色（可见边）贡献为 0，不会在可见模型上留下半透明黑边
-            this.environment.renderOutlineOverlay({ blending: THREE.AdditiveBlending });
-        } catch (err) {
-            // 白边渲染失败只跳过本帧，不影响正常场景
-            console.warn("[BimViewerController] 遮挡白边渲染失败，已跳过本帧:", err);
-        } finally {
-            pass.visibleEdgeColor.copy(savedVisibleColor);
-            pass.hiddenEdgeColor.copy(savedHiddenColor);
-            pass.edgeThickness = savedThickness;
-            pass.edgeStrength = savedStrength;
-            pass.edgeGlow = savedGlow;
-        }
-    }
-
     // ========== 渲染控制 ==========
 
     /** 暂停渲染循环（页面切换到后台时调用，释放 GPU） */
@@ -719,7 +657,6 @@ export class BimViewerController {
         this.resizeObserver.disconnect();
         this.gltfModelLoader.disablePicking();
         this._disposeGlobalOutline();
-        this.environment?.updateOutline([]);
         this.labelRenderer.dispose();
         this.domLabelRenderer.dispose();
         this.geoJsonRenderer.dispose();
@@ -731,6 +668,9 @@ export class BimViewerController {
 
         disposeObject3D(this.scene);
         this.scene.clear();
+        // 双透全屏叠加面片在独立场景中，需单独释放，disposeObject3D(this.scene) 覆盖不到
+        disposeObject3D(this.sceneOverlay);
+        this.sceneOverlay.clear();
         this.renderer.dispose();
         this.renderer.forceContextLoss();
         this.container?.replaceChildren();
@@ -758,7 +698,6 @@ export class BimViewerController {
                 // 瓦片调度、标签动画与可见性判定每帧执行：
                 // 这些 update 是瓦片渐进加载的驱动源，降频会直接拖慢模型出现速度
                 this.tileModelLoader.update();
-
                 this.labelRenderer.update(this.labelClock.getElapsedTime());
                 this.geoJsonRenderer.updateLabelVisibility(cam.position);
                 this.labelRenderer.updateTextLabelVisibility(cam.position);
@@ -790,8 +729,10 @@ export class BimViewerController {
                     this._renderSelectionOutline(cam);
                 }
 
-                // 遮挡白边：在正常画面之上叠加“被地形遮挡”的 BIM 外廓细白线
-                this._renderOccludedSilhouette(cam);
+                // 遮挡白边：单层模式下叠加在地形/模型之上（双透视无遮挡关系，跳过）
+                if (!this.dualPass) {
+                    this._renderOccludedSilhouette(cam);
+                }
 
                 // ---- 标签层始终在最上层（Layer 2，清深度后叠加） ----
                 // try-finally 保证相机 layer mask 和场景状态始终恢复，
@@ -838,6 +779,8 @@ export class BimViewerController {
      * @private
      */
     _renderDualPassComposite(cam, target = null) {
+        // 每帧合成前校验离屏目标尺寸，避免初始 1×1 或容器瞬时尺寸异常导致模型几乎不可见
+        this._ensureDualTargetSize();
         this.renderer.autoClear = false;
         this.camInner.copy(cam);
         this.camInner.layers.set(1);
@@ -897,6 +840,57 @@ export class BimViewerController {
     }
 
     /**
+     * 叠加遮挡白边（仅单层模式）。
+     * 收集整个 GLB 模型的网格作为 OutlinePass 选中对象：
+     * 全部选中后 BIM 内部互相遮挡不视为隐藏边，只有地形遮挡的部分显示白色轮廓。
+     *
+     * @param {THREE.Camera} cam - 主相机
+     */
+    _renderOccludedSilhouette(cam) {
+        if (!this._occludedSilhouetteEnabled) return;
+        if (!this.environment?.hasComposer()) return;
+        const meshes = this._getGltfMeshesForSilhouette();
+        if (meshes.length === 0) return;
+        try {
+            // 懒创建：首次开启时才分配 OutlinePass 及内部 RT
+            const pass = this.environment.ensureOccludedOutlinePass?.();
+            if (!pass) return;
+            this.environment.syncOutlineCamera(cam);
+            this.environment.updateOccludedOutline(meshes);
+            this.environment.renderOutlineOverlay(pass);
+        } catch (err) {
+            // 描边异常不能中断整帧渲染
+            console.warn("[BimViewerController] 遮挡白边渲染失败，已跳过本帧:", err);
+        }
+    }
+
+    /**
+     * 获取用于遮挡白边的 GLB 网格列表（按模型根节点子项数量缓存）。
+     * @returns {THREE.Mesh[]}
+     * @private
+     */
+    _getGltfMeshesForSilhouette() {
+        const root = this.gltfModelLoader?.root;
+        if (!root) return [];
+        const children = root.children;
+        const cache = this._occludedMeshCache;
+        if (
+            cache &&
+            cache.root === root &&
+            cache.children.length === children.length &&
+            cache.children.every((child, index) => child === children[index])
+        ) {
+            return cache.meshes;
+        }
+        const meshes = [];
+        root.traverse((child) => {
+            if (child.isMesh) meshes.push(child);
+        });
+        this._occludedMeshCache = { root, children: children.slice(), meshes };
+        return meshes;
+    }
+
+    /**
      * 校验双透内部渲染目标尺寸，避免容器尺寸异常时 GLB 被渲染进 1x1 纹理。
      * @private
      */
@@ -912,6 +906,9 @@ export class BimViewerController {
 
         if (this.rtInner.width !== w || this.rtInner.height !== h) {
             this.rtInner.setSize(w, h);
+        }
+        if (this.rtDualMain.width !== w || this.rtDualMain.height !== h) {
+            this.rtDualMain.setSize(w, h);
         }
 
         const aspect = this.container.clientWidth / Math.max(this.container.clientHeight, 1);
@@ -955,6 +952,8 @@ export class BimViewerController {
 
         // 窗口变化时重新同步瓦片 SSE 分辨率
         this.tileModelLoader.resize(this.cameraManager.camera, this.renderer);
+        // GeoJSON Line2 线宽依赖视口分辨率，跟随窗口同步
+        this.geoJsonRenderer?.resize?.();
 
         // 双透模式下同步内相机与渲染目标尺寸（始终更新，避免切换后尺寸不同步）
         this.camInner.aspect = width / height;
